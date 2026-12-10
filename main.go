@@ -13,7 +13,7 @@ import (
 	sherpa "github.com/k2-fsa/sherpa-onnx-go/v2/sherpa_onnx"
 )
 
-const version = "0.6.0"
+const version = "0.7.0"
 
 // After the wake phrase, listen this long for an optional command. If nothing
 // is heard, open OpenCode normally.
