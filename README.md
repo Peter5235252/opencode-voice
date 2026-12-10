@@ -196,9 +196,9 @@ launcher use your desktop's registered default terminal instead.
    service enters a cooldown (4 seconds for launches, 1 second for stop).
 
 The Go sherpa-onnx binding exposes only the detected keyword, not per-token
-timestamps. Unlike the earlier Rust build, audio immediately after the wake
-phrase is therefore not replayed into the command stream; commands are taken
-from the live stream during the countdown.
+timestamps. Audio immediately after the wake phrase is therefore not replayed
+into the command stream; commands are taken from the live stream during the
+countdown.
 
 The model and binary are built for x86_64 Linux. The release binary links
 against the system `libstdc++`/glibc and the bundled `sherpa-onnx` /

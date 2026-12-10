@@ -1,0 +1,6 @@
+* text=auto eol=lf
+
+# This repository is a Go project. Pin the language so the GitHub language bar
+# does not keep reporting the old implementation.
+*.go linguist-language=Go
+*.sh linguist-language=Shell

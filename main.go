@@ -267,7 +267,7 @@ func logf(format string, args ...any) {
 
 // listener tracks the five-second listening window and the optional pending
 // OPEN command. It replaces the individual Option/Instant variables that the
-// Rust implementation kept in the main loop.
+// previous implementation kept in the main loop.
 type listener struct {
 	active          bool
 	until           time.Time
@@ -414,7 +414,7 @@ func run(cfg Config) error {
 						gate.Reset()
 
 						// The Go bindings do not expose per-token timestamps, so the
-						// post-wake audio replay used by the Rust version is not
+						// post-wake audio replay used by the earlier version is not
 						// available here. Commands spoken immediately after the wake
 						// phrase are still picked up by the five-second window.
 					}

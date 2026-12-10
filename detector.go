@@ -144,11 +144,11 @@ func NewDetector(modelDir string, threshold float32, sampleRate uint32) (*Detect
 // AcceptWake feeds audio to the always-on wake stream. On a wake phrase it
 // returns the detected keyword.
 //
-// The Rust version also replayed the audio that followed the wake phrase into
-// the command stream, using per-token timestamps from the recognizer. The Go
-// bindings only expose the keyword string, so that replay is skipped here; the
-// five-second listening window still catches commands spoken immediately after
-// the wake phrase.
+// The previous implementation also replayed the audio that followed the wake
+// phrase into the command stream, using per-token timestamps from the
+// recognizer. The Go bindings only expose the keyword string, so that replay
+// is skipped here; the five-second listening window still catches commands
+// spoken immediately after the wake phrase.
 func (d *Detector) AcceptWake(sampleRate uint32, samples []float32) (Detection, bool) {
 	if len(samples) == 0 {
 		return Detection{}, false
