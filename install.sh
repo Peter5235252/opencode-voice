@@ -6,6 +6,7 @@ MODEL_NAME="sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
 MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/${MODEL_NAME}.tar.bz2"
 
 BIN_DIR="${HOME}/.local/bin"
+LIB_DIR="${HOME}/.local/lib/opencode-voice"
 DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 MODEL_ROOT="${DATA_HOME}/opencode-voice/models"
 MODEL_DIR="${MODEL_ROOT}/${MODEL_NAME}"
@@ -42,7 +43,7 @@ command -v opencode >/dev/null 2>&1 || {
     exit 1
 }
 
-mkdir -p "$BIN_DIR" "$MODEL_ROOT" "$UNIT_DIR"
+mkdir -p "$BIN_DIR" "$LIB_DIR" "$MODEL_ROOT" "$UNIT_DIR"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -64,6 +65,9 @@ tar -xzf "${TMP_DIR}/opencode-voice.tar.gz" -C "$TMP_DIR"
 install -Dm755 "${TMP_DIR}/opencode-voice" "${BIN_DIR}/opencode-voice"
 if [ -f "${TMP_DIR}/opencode-voice-help" ]; then
     install -Dm755 "${TMP_DIR}/opencode-voice-help" "${BIN_DIR}/opencode-voice-help"
+fi
+if [ -d "${TMP_DIR}/lib" ]; then
+    install -Dm755 "${TMP_DIR}"/lib/*.so* "${LIB_DIR}/"
 fi
 
 if [ ! -f "${MODEL_DIR}/tokens.txt" ]; then
@@ -103,6 +107,7 @@ systemctl --user restart opencode-voice.service
 printf '\nInstalled.\n'
 printf '  binary:  %s\n' "${BIN_DIR}/opencode-voice"
 printf '  help:    %s\n' "${BIN_DIR}/opencode-voice-help"
+printf '  libs:    %s\n' "${LIB_DIR}"
 printf '  model:   %s\n' "${MODEL_DIR}"
 printf '  service: %s\n' "${UNIT_DIR}/opencode-voice.service"
 printf '\nSay "Hey, OpenCode" and then open, open mini, mini, open ChatGPT, open Claude, continue/resume, stop, help, or never mind within 5 seconds; no command cancels.\n'

@@ -31,12 +31,12 @@ Built for a low-power ThinkPad T480:
 
 - **Offline** — no cloud, no API keys, microphone audio stays on the machine.
 - **Lightweight** — 3.3M-parameter sherpa-onnx keyword spotter (~20 MB model).
-- **Efficient** — one worker thread, one shared 3.3M-parameter model, and 16 kHz
+- **Efficient** — one worker goroutine, one shared 3.3M-parameter model, and 16 kHz
   mono where PipeWire can provide it. A tiny RMS gate skips wake-word decoding
   while the room is quiet, so idle CPU is near zero. The command and mini
   keyword streams run only during the five-second listening window, and active
   decoding still uses only a fraction of one CPU core.
-- **Simple** — Rust binary + user systemd service. No Electron, no Python, no
+- **Simple** — Go binary + user systemd service. No Electron, no Python, no
   background daemon framework.
 
 ## Requirements
@@ -67,6 +67,7 @@ The script installs:
 | --- | --- |
 | `~/.local/bin/opencode-voice` | The binary |
 | `~/.local/bin/opencode-voice-help` | Voice command help shown by “help” |
+| `~/.local/lib/opencode-voice/` | Bundled `sherpa-onnx` and `onnxruntime` libraries |
 | `~/.local/share/opencode-voice/models/...` | Offline KWS model |
 | `~/.config/systemd/user/opencode-voice.service` | Autostart user service |
 
@@ -161,15 +162,15 @@ launcher use your desktop's registered default terminal instead.
   your preferred terminal there.
 - **No notification appears:** install `libnotify` (`notify-send`). Voice
   commands still work without it; only the visual countdown is missing.
-- To add another pronunciation, edit `WAKE_KEYWORDS` or `COMMAND_KEYWORDS` in
-  `src/detector.rs`. The keywords are sentencepiece/BPE pieces and can be
+- To add another pronunciation, edit `wakeKeywords` or `commandKeywords` in
+  `detector.go`. The keywords are sentencepiece/BPE pieces and can be
   generated with the model's `bpe.model`.
 
 ## How it works
 
-1. `cpal` opens the default input (preferring 16 kHz mono; otherwise the device
-   default) and downmixes to mono in the audio callback.
-2. A lock-free ring buffer hands samples to a single worker thread in 100 ms
+1. `miniaudio` (through the Go `malgo` bindings) opens the default input at
+   16 kHz mono and copies samples out of the realtime audio callback.
+2. A buffered channel hands samples to a single worker goroutine in 100 ms
    chunks.
 3. A cheap RMS gate drops quiet chunks and keeps a half-second preroll. When
    speech starts it replays the preroll, then feeds the always-on wake stream
@@ -194,14 +195,31 @@ launcher use your desktop's registered default terminal instead.
 7. After an action, the streams are reset, stale audio is drained, and the
    service enters a cooldown (4 seconds for launches, 1 second for stop).
 
+The Go sherpa-onnx binding exposes only the detected keyword, not per-token
+timestamps. Unlike the earlier Rust build, audio immediately after the wake
+phrase is therefore not replayed into the command stream; commands are taken
+from the live stream during the countdown.
+
 The model and binary are built for x86_64 Linux. The release binary links
-against the system `libstdc++`/glibc and does not require Rust at runtime.
+against the system `libstdc++`/glibc and the bundled `sherpa-onnx` /
+`onnxruntime` shared libraries, and does not require Go at runtime.
 
 ## Build
 
 Builds happen on GitHub Actions, not on the T480. The workflow uses an
-`archlinux:latest` container, installs Rust and ALSA headers, then runs
-`cargo test --release --locked` and `cargo build --release --locked`.
+`archlinux:latest` container, installs Go and the gcc toolchain, then runs
+`go vet ./...`, `go test ./...`, and `go build`.
+
+For local development:
+
+```bash
+go test ./...
+go build
+```
+
+The workflow sets the binary's RUNPATH to `$ORIGIN/../lib/opencode-voice` and
+ships `libsherpa-onnx-c-api.so` and `libonnxruntime.so` in the release tarball,
+so the binary finds them from `~/.local/lib/opencode-voice` after installation.
 
 Push a tag to publish a release:
 
@@ -219,6 +237,7 @@ systemctl --user disable --now opencode-voice
 rm -f ~/.config/systemd/user/opencode-voice.service
 rm -f ~/.local/bin/opencode-voice
 rm -f ~/.local/bin/opencode-voice-help
+rm -rf ~/.local/lib/opencode-voice
 rm -rf ~/.local/share/opencode-voice
 systemctl --user daemon-reload
 ```
