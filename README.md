@@ -1,5 +1,5 @@
 > **Archived — development has halted.**  
-> opencode-voice is no longer maintained. Development continues in **Kestrel**, a general-purpose Linux-first, local-first voice layer: https://github.com/Peter5235252/kestrel
+> opencode-voice suffered from scope creep: it grew beyond the small, focused tool it started as and no longer fits the direction I want to take. It is no longer maintained. Development continues in **Kestrel**, a general-purpose Linux-first, local-first voice layer: https://github.com/Peter5235252/kestrel
 
 # opencode-voice
 
