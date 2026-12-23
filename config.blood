@@ -1,7 +1,7 @@
 /// Command-line parsing and configuration.
 namespace opencode.voice
 
-pub const VERSION: str = "0.9.0"
+pub const VERSION: str = "0.9.5"
 
 pub const USAGE: str = r#"opencode-voice - launch or control OpenCode with your voice
 

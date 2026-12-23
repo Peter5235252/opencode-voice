@@ -12,7 +12,6 @@ DATA_HOME="${XDG_DATA_HOME:-${HOME}/.local/share}"
 MODEL_ROOT="${DATA_HOME}/opencode-voice/models"
 MODEL_DIR="${MODEL_ROOT}/${MODEL_NAME}"
 MAN_DIR="${DATA_HOME}/man/man1"
-UNIT_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 
 need() {
     command -v "$1" >/dev/null 2>&1 || {
@@ -24,7 +23,6 @@ need() {
 need curl
 need tar
 need sha256sum
-need systemctl
 
 verify_sha256() {
     local expected="$1"
@@ -55,7 +53,7 @@ command -v opencode >/dev/null 2>&1 || {
     exit 1
 }
 
-mkdir -p "$BIN_DIR" "$LIB_DIR" "$MODEL_ROOT" "$UNIT_DIR"
+mkdir -p "$BIN_DIR" "$LIB_DIR" "$MODEL_ROOT"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -101,39 +99,20 @@ else
     printf 'Wake-word model already present.\n'
 fi
 
-cat > "${UNIT_DIR}/opencode-voice.service" <<EOF
-[Unit]
-Description=OpenCode voice launcher
-Documentation=https://github.com/${REPO}
-After=graphical-session.target pipewire.service wireplumber.service
-PartOf=graphical-session.target
-ConditionPathExists=${BIN_DIR}/opencode-voice
+if [ ! -f "${TMP_DIR}/service-managers.sh" ]; then
+    printf 'Release is missing service-managers.sh; cannot install the service.\n' >&2
+    exit 1
+fi
+# shellcheck source=/dev/null
+. "${TMP_DIR}/service-managers.sh"
 
-[Service]
-Type=simple
-WorkingDirectory=%h
-ExecStart=${BIN_DIR}/opencode-voice --model-dir ${MODEL_DIR}
-Restart=on-failure
-RestartSec=3
-Nice=10
-IOSchedulingClass=idle
-NoNewPrivileges=true
-RuntimeDirectory=opencode-voice
-PrivateTmp=true
-ProtectSystem=full
-ProtectKernelTunables=true
-ProtectKernelModules=true
-ProtectControlGroups=true
-RestrictSUIDSGID=true
-LockPersonality=true
-
-[Install]
-WantedBy=graphical-session.target
-EOF
-
-systemctl --user daemon-reload
-systemctl --user enable opencode-voice.service
-systemctl --user restart opencode-voice.service
+SERVICE_MANAGER="$(detect_service_manager)"
+printf 'Installing service for: %s\n' "$(service_manager_label "${SERVICE_MANAGER}")"
+if ! install_service_manager "${SERVICE_MANAGER}" "${BIN_DIR}/opencode-voice" "${MODEL_DIR}" "${REPO}"; then
+    printf 'Could not install the %s service.\n' "${SERVICE_MANAGER}" >&2
+    exit 1
+fi
+INSTALLED_MANAGER="${OPENCODE_VOICE_INSTALLED_MANAGER:-${SERVICE_MANAGER}}"
 
 printf '\nInstalled.\n'
 printf '  binary:  %s\n' "${BIN_DIR}/opencode-voice"
@@ -141,6 +120,7 @@ printf '  help:    %s\n' "${BIN_DIR}/opencode-voice-help"
 printf '  man:     %s\n' "${MAN_DIR}/opencode-voice.1"
 printf '  libs:    %s\n' "${LIB_DIR}"
 printf '  model:   %s\n' "${MODEL_DIR}"
-printf '  service: %s\n' "${UNIT_DIR}/opencode-voice.service"
+printf '  service: %s\n' "$(service_manager_label "${INSTALLED_MANAGER}")"
+printf '\nService control:\n'
+service_control_hint "${INSTALLED_MANAGER}"
 printf '\nSay "Hey, OpenCode" and then open, open mini, mini, open ChatGPT, open Claude, continue/resume, stop, dictate, open Hex, new session, status, help, or never mind within 5 seconds; no command cancels.\n'
-printf 'Logs: journalctl --user -u opencode-voice -f\n'

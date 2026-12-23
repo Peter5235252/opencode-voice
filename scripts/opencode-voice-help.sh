@@ -41,11 +41,25 @@ Listener control and diagnostics
   opencode-voice doctor
   opencode-voice calibrate
 
-Service commands
-----------------
-  systemctl --user status opencode-voice
-  systemctl --user restart opencode-voice
-  journalctl --user -u opencode-voice -f
+Service and autostart
+---------------------
+  The installer detects systemd, runit, OpenRC, dinit, s6 or SysVinit, and
+  falls back to an XDG desktop autostart entry. Force a choice with
+  OPENCODE_VOICE_SERVICE_MANAGER=systemd|runit|openrc|dinit|s6|sysvinit|autostart
+
+  systemd:   systemctl --user status opencode-voice
+             systemctl --user restart opencode-voice
+             journalctl --user -u opencode-voice -f
+  runit:     sv status ~/.config/runit/service/opencode-voice
+             sv restart ~/.config/runit/service/opencode-voice
+  OpenRC:    rc-service --user opencode-voice status
+             rc-service --user opencode-voice restart
+  dinit:     dinitctl --user status opencode-voice
+             dinitctl --user restart opencode-voice
+  s6:        s6-svstat ~/.config/s6/service/opencode-voice
+             s6-svc -r ~/.config/s6/service/opencode-voice
+  fallback:  opencode-voice status
+  logs (non-systemd): tail -f ~/.local/state/opencode-voice/opencode-voice.log
 
 EOF
 

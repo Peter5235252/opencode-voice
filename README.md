@@ -46,8 +46,9 @@ Built for a low-power ThinkPad T480:
   idle CPU is near zero. The command and mini keyword streams run only during
   the five-second listening window, and active decoding still uses only a
   fraction of one CPU core.
-- **Simple** — one Blood binary + user systemd service. No Electron, no Python,
-  no background daemon framework, no Go toolchain.
+- **Simple** — one Blood binary plus a user service or XDG autostart entry for
+  systemd, runit, OpenRC, dinit, s6, SysVinit or any desktop. No Electron, no
+  Python, no background daemon framework, no Go toolchain.
 - **Controllable** — pause/resume/query the listener, run setup checks, calibrate
   your room noise, and add custom voice commands from a small config file.
 
@@ -90,7 +91,7 @@ this repository. C is used only at the native boundary:
 ## Install
 
 The release binary is built by GitHub Actions. To install the latest release,
-the wake-word model, and the systemd user service:
+the wake-word model, and a service matched to your init system:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/Peter5235252/opencode-voice/main/install.sh | bash
@@ -106,20 +107,49 @@ The script installs:
 | `~/.local/share/man/man1/opencode-voice.1` | Man page |
 | `~/.local/lib/opencode-voice/` | Bundled `sherpa-onnx` and `onnxruntime` libraries |
 | `~/.local/share/opencode-voice/models/...` | Offline KWS model |
-| `~/.config/systemd/user/opencode-voice.service` | Autostart user service |
-
-Start/stop/check it with:
-
-```bash
-systemctl --user status opencode-voice
-systemctl --user restart opencode-voice
-journalctl --user -u opencode-voice -f
-```
+| `~/.local/share/opencode-voice/service/` | Helper scripts for runit/s6/autostart |
+| `~/.local/state/opencode-voice/opencode-voice.log` | Log file for non-systemd services |
+| systemd | `~/.config/systemd/user/opencode-voice.service` |
+| runit | `~/.config/runit/service/opencode-voice/run` |
+| OpenRC | `~/.config/rc/init.d/opencode-voice` |
+| dinit | `~/.config/dinit.d/opencode-voice` |
+| s6 | `~/.config/s6/service/opencode-voice/run` |
+| SysVinit (root) | `/etc/init.d/opencode-voice` |
+| fallback | `~/.config/autostart/opencode-voice.desktop` |
 
 The installer verifies the release tarball against its published `.sha256`
 checksum and the wake-word model against a pinned SHA-256 before installing.
-The systemd unit runs with `NoNewPrivileges`, `PrivateTmp` and read-only system
-paths (`ProtectSystem=full`).
+
+### Non-systemd init systems
+
+No systemd is required. The installer detects the available user service
+interface and configures it automatically:
+
+| Manager | Detection / install behavior | Control |
+| --- | --- | --- |
+| **systemd** | `systemctl --user` user bus responds; installs a user unit with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=full` and `RuntimeDirectory=opencode-voice` | `systemctl --user status / restart opencode-voice`; `journalctl --user -u opencode-voice -f` |
+| **runit** | `runsvdir` + `sv`; installs a per-user service tree under `~/.config/runit/service/` and starts a user `runsvdir`; if a writable `$SVDIR` exists, links the service into it instead | `sv status ~/.config/runit/service/opencode-voice`; `sv restart ...` |
+| **OpenRC** | OpenRC 0.60+ user services (`rc-update --user show` works); installs `~/.config/rc/init.d/opencode-voice` and adds it to the user `default` runlevel | `rc-service --user opencode-voice status / restart` |
+| **dinit** | responsive `dinitctl --user`; installs `~/.config/dinit.d/opencode-voice`, enables it and starts it; falls back to autostart if enabling fails | `dinitctl --user status / restart opencode-voice` |
+| **s6** | `s6-svscan` + `s6-svc`; installs a per-user s6 service tree under `~/.config/s6/service/` and starts a user `s6-svscan` | `s6-svstat ~/.config/s6/service/opencode-voice`; `s6-svc -r ...` |
+| **SysVinit** | When run as root, installs `/etc/init.d/opencode-voice`; non-root installs use autostart | `/etc/init.d/opencode-voice status / restart` |
+| **XDG autostart** | Fallback for any desktop (and older OpenRC); starts the listener at login and restarts it if it exits | `opencode-voice status`; `tail -f ~/.local/state/opencode-voice/opencode-voice.log` |
+
+runit, s6 and the autostart fallback all work rootlessly: they supervise or
+respawn a per-user listener without touching system directories. Force a
+specific manager when detection is ambiguous:
+
+```bash
+curl -fsSL .../install.sh | OPENCODE_VOICE_SERVICE_MANAGER=openrc bash
+# values: systemd, runit, openrc, dinit, s6, sysvinit, autostart
+```
+
+Non-systemd services write their log to
+`~/.local/state/opencode-voice/opencode-voice.log` (or
+`$XDG_STATE_HOME/opencode-voice/opencode-voice.log`). `opencode-voice status`,
+`pause`, `resume`, `doctor` and `calibrate` work identically under every
+manager because they use the listener's own control files and do not call the
+init system.
 
 ## Usage
 
@@ -357,8 +387,9 @@ against the system `libstdc++`/glibc and the bundled `sherpa-onnx` /
 
 Builds happen on GitHub Actions, not on the T480. The workflow installs Blood
 0.0.19 and Clang on Ubuntu, fetches and verifies the pinned native dependencies,
-then runs `blood check`, `blood test`, and `blood build`. Release tarballs are
-published together with a `.sha256` checksum file.
+then runs `blood check`, `blood test`, `blood build`, and the service-manager
+shell tests. Release tarballs are published together with a `.sha256` checksum
+file and include `service-managers.sh` for the installer.
 
 For local development:
 
@@ -378,23 +409,47 @@ blood build opencode.voice.main -o bin/opencode-voice
 Push a tag to publish a release:
 
 ```sh
-git tag v0.9.0
-git push origin v0.9.0
+git tag v0.9.5
+git push origin v0.9.5
 ```
 
 You can also run the **Build** workflow manually from the Actions tab.
 
 ## Uninstall
 
+Stop and remove the service for the manager you use, then remove the installed
+files:
+
 ```bash
+# systemd
 systemctl --user disable --now opencode-voice
 rm -f ~/.config/systemd/user/opencode-voice.service
+systemctl --user daemon-reload
+
+# runit / s6 (user-supervised trees)
+rm -rf ~/.config/runit/service/opencode-voice
+rm -rf ~/.config/s6/service/opencode-voice
+
+# OpenRC user service
+rc-service --user opencode-voice stop 2>/dev/null || true
+rc-update --user del opencode-voice default 2>/dev/null || true
+rm -f ~/.config/rc/init.d/opencode-voice
+
+# dinit user service
+dinitctl --user disable opencode-voice 2>/dev/null || true
+dinitctl --user stop opencode-voice 2>/dev/null || true
+rm -f ~/.config/dinit.d/opencode-voice
+
+# fallback autostart
+rm -f ~/.config/autostart/opencode-voice.desktop
+
+# shared files
 rm -f ~/.local/bin/opencode-voice
 rm -f ~/.local/bin/opencode-voice-help
 rm -f ~/.local/share/man/man1/opencode-voice.1
 rm -rf ~/.local/lib/opencode-voice
 rm -rf ~/.local/share/opencode-voice
-systemctl --user daemon-reload
+rm -rf ~/.local/state/opencode-voice
 ```
 
 ## License

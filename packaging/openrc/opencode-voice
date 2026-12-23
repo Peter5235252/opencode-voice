@@ -1,0 +1,11 @@
+#!/sbin/openrc-run
+# OpenRC 0.60+ user service: ~/.config/rc/init.d/opencode-voice
+# (or a system service in /etc/init.d/opencode-voice).
+description="OpenCode voice launcher"
+supervisor=supervise-daemon
+command="/usr/bin/opencode-voice"
+respawn_delay=3
+
+depend() {
+    after dbus
+}
