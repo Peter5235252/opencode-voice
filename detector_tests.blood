@@ -1,0 +1,89 @@
+namespace opencode.voice
+
+fn has_keyword(haystack: str, needle: str) -> bool {
+    haystack.contains(needle)
+}
+
+test "keywords are tokenized and complete" {
+    assert std.text.count(wake_keywords, "\n") == 4u64
+    assert wake_keywords.contains("▁HE Y")
+    assert wake_keywords.ends_with("\n")
+
+    let checks: [str; 20] = [
+        "▁O P EN",
+        "▁O P EN ▁MIN I #0.05",
+        "▁MIN I #0.05",
+        "▁O P EN ▁CHA T G P T #0.05",
+        "▁O P EN ▁CHA T ▁G P T #0.05",
+        "▁O P EN ▁CHA T ▁G P #0.05",
+        "▁CHA T G P T #0.08",
+        "▁CHA T ▁G P #0.08",
+        "▁O P EN ▁C LA U DE #0.05",
+        "▁C LA #0.05",
+        "▁CON T IN U E",
+        "▁RE S U ME #0.15",
+        "▁ST O P",
+        "▁HELP #0.08",
+        "▁NEVER ▁MIN D",
+        "▁DI C T ATE #0.10",
+        "▁O P EN ▁HE X #0.05",
+        "▁HE X #0.10",
+        "▁O P EN ▁MIN I",
+        "▁HELP",
+    ]
+    for check in checks {
+        assert has_keyword(command_keywords, check)
+    }
+    assert command_keywords.ends_with("\n")
+    assert mini_keywords == "▁MIN I #0.05\n"
+
+    let pending_checks: [str; 7] = [
+        "▁MIN #0.05", "▁CHA #0.05", "▁CHA T #0.05",
+        "▁C LA #0.05", "▁C L O #0.05", "▁HE #0.05", "▁HE X #0.05",
+    ]
+    for check in pending_checks {
+        assert pending_keywords.contains(check)
+    }
+}
+
+test "pending command classification" {
+    assert pending_command_for_keyword("MIN") is .Some(.Mini)
+    assert pending_command_for_keyword("CHA") is .Some(.ChatGpt)
+    assert pending_command_for_keyword("CHAT") is .Some(.ChatGpt)
+    assert pending_command_for_keyword("C LA") is .Some(.Claude)
+    assert pending_command_for_keyword("C LO") is .Some(.Claude)
+    assert pending_command_for_keyword("HE") is .Some(.OpenHex)
+    assert pending_command_for_keyword("HEX") is .Some(.OpenHex)
+    assert pending_command_for_keyword("HEY OPENCODE") is .None
+}
+
+test "classifies all commands" {
+    assert classify_command("OPEN") is .Some(.Open)
+    assert classify_command("OPEN MINI") is .Some(.Mini)
+    assert classify_command("MINI") is .Some(.Mini)
+    assert classify_command("OPEN CHATGPT") is .Some(.ChatGpt)
+    assert classify_command("CHATGPT") is .Some(.ChatGpt)
+    assert classify_command("CHAT GP") is .Some(.ChatGpt)
+    assert classify_command("OPEN CLAUDE") is .Some(.Claude)
+    assert classify_command("CLAUDE") is .Some(.Claude)
+    assert classify_command("CONTINUE") is .Some(.Continue)
+    assert classify_command("RESUME") is .Some(.Continue)
+    assert classify_command("resume") is .Some(.Continue)
+    assert classify_command("STOP") is .Some(.Stop)
+    assert classify_command("HELP") is .Some(.Help)
+    assert classify_command("NEVER MIND") is .Some(.NeverMind)
+    assert classify_command("nevermind") is .Some(.NeverMind)
+    assert classify_command("DICTATE") is .Some(.Dictate)
+    assert classify_command("OPEN HEX") is .Some(.OpenHex)
+    assert classify_command("HEX") is .Some(.OpenHex)
+    assert classify_command("something else") is .None
+}
+
+test "command labels and names" {
+    assert command_label(.Dictate) == "DICTATE"
+    assert command_name(.Dictate) == "dictate"
+    assert command_label(.OpenHex) == "OPEN HEX"
+    assert command_name(.OpenHex) == "open hex"
+    assert command_label(.NeverMind) == "NEVER MIND"
+    assert command_name(.NeverMind) == "never mind"
+}

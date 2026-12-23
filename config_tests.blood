@@ -1,0 +1,74 @@
+namespace opencode.voice
+
+fn parse_ok(args: Vec<str>) -> ParsedCommand needs { std.sys.Host } {
+    match parse_args(args) {
+        .Ok(c) => c,
+        .Err(_) => {
+            assert false
+            ParsedCommand { kind: .Run, config: default_config() }
+        },
+    }
+}
+
+test "parses defaults" {
+    provide { std.sys.Host } {
+        let cmd: ParsedCommand = parse_ok([])
+        assert cmd.kind is .Run
+        let cfg: Config = cmd.config
+        assert cfg.threshold == 0.15f32
+        assert cfg.energy_gate == 0.003f32
+        assert cfg.cooldown_ns == 4_000_000_000u64
+        assert cfg.device is .None
+        assert cfg.terminal is .None
+        assert cfg.wav == ""
+        assert !cfg.dry_run
+    }
+}
+
+test "parses overrides" {
+    provide { std.sys.Host } {
+        let cmd: ParsedCommand = parse_ok([
+            "--device", "USB Mic",
+            "--terminal", "alacritty",
+            "--threshold", "0.25",
+            "--energy-gate", "0.01",
+            "--cooldown", "2.5",
+            "--dry-run",
+        ])
+        let cfg: Config = cmd.config
+        assert cfg.device is .Some("USB Mic")
+        assert cfg.terminal is .Some("alacritty")
+        assert cfg.threshold == 0.25f32
+        assert cfg.energy_gate == 0.01f32
+        assert cfg.cooldown_ns == 2_500_000_000u64
+        assert cfg.dry_run
+    }
+}
+
+test "terminal auto clears override" {
+    provide { std.sys.Host } {
+        let cmd: ParsedCommand = parse_ok(["--terminal", "auto"])
+        assert cmd.config.terminal is .None
+    }
+}
+
+test "parses help version and list devices" {
+    provide { std.sys.Host } {
+        assert parse_ok(["-h"]).kind is .Help
+        assert parse_ok(["--help"]).kind is .Help
+        assert parse_ok(["-V"]).kind is .Version
+        assert parse_ok(["--version"]).kind is .Version
+        assert parse_ok(["--list-devices"]).kind is .ListDevices
+    }
+}
+
+test "rejects invalid values" {
+    provide { std.sys.Host } {
+        assert parse_args(["--threshold", "2"]).is_err()
+        assert parse_args(["--energy-gate", "-1"]).is_err()
+        assert parse_args(["--cooldown", "-1"]).is_err()
+        assert parse_args(["--device"]).is_err()
+        assert parse_args(["--terminal"]).is_err()
+        assert parse_args(["--nope"]).is_err()
+    }
+}

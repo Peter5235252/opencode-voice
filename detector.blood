@@ -1,0 +1,243 @@
+/// Wake-word and command keyword spotting via sherpa-onnx.
+namespace opencode.voice
+
+// The wake stream only contains the wake phrase. The command stream is fed
+// only during the five-second listening window, so short words such as "open"
+// cannot trigger inside "OpenCode".
+pub const wake_keywords: str = "▁HE Y ▁O P EN ▁CO DE\n▁HE Y ▁O P EN CO DE\n▁HE Y ▁O P EN ▁CO AT\n▁HE Y ▁O P EN ▁CO DER\n"
+
+// Command words use per-keyword thresholds. "help" is a single short token and
+// needs a slightly lower threshold than the longer commands. "dictate" and
+// "open Hex" extend the launcher with Anomaly's Hex voice dictation.
+pub const command_keywords: str = "▁O P EN #0.15\n▁O P EN ▁MIN I #0.05\n▁MIN I #0.05\n▁O P EN ▁CHA T G P T #0.05\n▁O P EN ▁CHA T ▁G P T #0.05\n▁O P EN ▁CHA T ▁G P #0.05\n▁CHA T G P T #0.08\n▁CHA T ▁G P T #0.08\n▁CHA T ▁G P #0.08\n▁O P EN ▁C LA U DE #0.05\n▁C LA #0.05\n▁CON T IN U E #0.15\n▁RE S U ME #0.15\n▁ST O P #0.15\n▁HELP #0.08\n▁NEVER ▁MIN D #0.10\n▁NE VER ▁MIN D #0.10\n▁DI C T ATE #0.10\n▁O P EN ▁HE X #0.05\n▁HE X #0.10\n"
+
+pub const mini_keywords: str = "▁MIN I #0.05\n"
+
+// Used only after the OPEN command has been heard. Short prefixes let "open
+// mini", "open ChatGPT", "open Claude", and "open Hex" resolve before the
+// plain OPEN timeout.
+pub const pending_keywords: str = "▁MIN #0.05\n▁CHA #0.05\n▁CHA T #0.05\n▁C LA #0.05\n▁C L O #0.05\n▁HE #0.05\n▁HE X #0.05\n"
+
+pub const ENCODER_FILE: str = "encoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+pub const DECODER_FILE: str = "decoder-epoch-12-avg-2-chunk-16-left-64.onnx"
+pub const JOINER_FILE: str = "joiner-epoch-12-avg-2-chunk-16-left-64.onnx"
+pub const TOKENS_FILE: str = "tokens.txt"
+
+@derive(std.Eq, Copy)
+pub enum VoiceCommand {
+    Wake
+    Open
+    Mini
+    ChatGpt
+    Claude
+    Continue
+    Stop
+    Help
+    NeverMind
+    Dictate
+    OpenHex
+}
+
+pub struct Detection {
+    pub command: VoiceCommand
+    pub keyword: str
+}
+
+pub struct CommandHit {
+    pub command: VoiceCommand
+    pub keyword: str
+}
+
+pub fn command_name(cmd: VoiceCommand) -> str {
+    match cmd {
+        .Wake => "listen",
+        .Open => "open",
+        .Mini => "mini",
+        .ChatGpt => "chatgpt",
+        .Claude => "claude",
+        .Continue => "continue",
+        .Stop => "stop",
+        .Help => "help",
+        .NeverMind => "never mind",
+        .Dictate => "dictate",
+        .OpenHex => "open hex",
+    }
+}
+
+pub fn command_label(cmd: VoiceCommand) -> str {
+    match cmd {
+        .Wake => "WAKE",
+        .Open => "OPEN",
+        .Mini => "MINI",
+        .ChatGpt => "CHATGPT",
+        .Claude => "CLAUDE",
+        .Continue => "CONTINUE",
+        .Stop => "STOP",
+        .Help => "HELP",
+        .NeverMind => "NEVER MIND",
+        .Dictate => "DICTATE",
+        .OpenHex => "OPEN HEX",
+    }
+}
+
+fn normalize_keyword(keyword: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..keyword.len() {
+        let c: u8 = keyword.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c)
+        } else if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn pending_command_for_keyword(keyword: str) -> Option<VoiceCommand> {
+    match normalize_keyword(keyword) {
+        "min" => .Some(.Mini),
+        "cha" | "chat" => .Some(.ChatGpt),
+        "cla" | "clo" => .Some(.Claude),
+        "he" | "hex" => .Some(.OpenHex),
+        _ => .None,
+    }
+}
+
+pub fn classify_command(keyword: str) -> Option<VoiceCommand> {
+    match normalize_keyword(keyword) {
+        "open" => .Some(.Open),
+        "openmini" | "mini" => .Some(.Mini),
+        "openchatgpt" | "chatgp" | "chatgpt" => .Some(.ChatGpt),
+        "openclaude" | "claude" => .Some(.Claude),
+        "continue" | "resume" => .Some(.Continue),
+        "stop" => .Some(.Stop),
+        "help" => .Some(.Help),
+        "nevermind" => .Some(.NeverMind),
+        "dictate" => .Some(.Dictate),
+        "openhex" | "hex" => .Some(.OpenHex),
+        _ => .None,
+    }
+}
+
+pub fn model_file(model_dir: str, name: str) -> Result<str, str> needs { std.sys.Fs } {
+    let path: str = std.path.join(model_dir, name)
+    let regular: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !regular {
+        return .Err("missing model file: ${path}\nRun install.sh to download the wake-word model.")
+    }
+    .Ok(path)
+}
+
+@derive(Copy)
+pub struct Detector {
+    pub handle: std.ffi.MutPtr<u8>
+    pub sample_rate: u32
+}
+
+pub fn Detector.new(model_dir: str, threshold: f32, sample_rate: u32) -> Result<Detector, str> needs { std.sys.Fs, std.mem.Arena, VoiceFfi } {
+    let encoder: str = match model_file(model_dir, ENCODER_FILE) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let decoder: str = match model_file(model_dir, DECODER_FILE) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let joiner: str = match model_file(model_dir, JOINER_FILE) { .Ok(p) => p, .Err(e) => return .Err(e) }
+    let tokens: str = match model_file(model_dir, TOKENS_FILE) { .Ok(p) => p, .Err(e) => return .Err(e) }
+
+    let created: std.Result<Option<std.ffi.MutPtr<u8>>, std.Malformed> = try {
+        let c_encoder: std.ffi.CStr = std.ffi.CStr.from_str(encoder)?
+        let c_decoder: std.ffi.CStr = std.ffi.CStr.from_str(decoder)?
+        let c_joiner: std.ffi.CStr = std.ffi.CStr.from_str(joiner)?
+        let c_tokens: std.ffi.CStr = std.ffi.CStr.from_str(tokens)?
+        let c_wake: std.ffi.CStr = std.ffi.CStr.from_str(wake_keywords)?
+        let c_command: std.ffi.CStr = std.ffi.CStr.from_str(command_keywords)?
+        let c_mini: std.ffi.CStr = std.ffi.CStr.from_str(mini_keywords)?
+        let c_pending: std.ffi.CStr = std.ffi.CStr.from_str(pending_keywords)?
+        .Ok(VoiceFfi.ov_detector_create(
+            c_encoder, c_decoder, c_joiner, c_tokens,
+            c_wake, c_command, c_mini, c_pending, threshold,
+        ))
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0 }),
+    }
+    let handle: Option<std.ffi.MutPtr<u8>> = match created {
+        .Ok(h) => h,
+        .Err(_) => return .Err("model path contains a NUL byte"),
+    }
+    let h: std.ffi.MutPtr<u8> = match handle {
+        .Some(v) => v,
+        .None => return .Err("could not create the keyword spotter from ${model_dir}"),
+    }
+    let sr: u32 = if sample_rate < 8000 { 8000 } else { sample_rate }
+    .Ok(Detector { handle: h, sample_rate: sr })
+}
+
+pub fn Detector.accept_wake(det: Detector, sample_rate: u32, samples: [f32]) -> Option<Detection> needs { std.mem.Arena, VoiceFfi } {
+    if samples.len() == 0 { return .None }
+    let buf: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let found: i32 = VoiceFfi.ov_detector_accept_wake(det.handle, sample_rate.to_i32(), samples, mut buf)
+    if found == 1 {
+        let keyword: str = cbuf_text(buf)
+        .Some(Detection { command: .Wake, keyword })
+    } else {
+        .None
+    }
+}
+
+pub fn Detector.accept_command(det: Detector, sample_rate: u32, samples: [f32]) -> Option<CommandHit> needs { std.mem.Arena, VoiceFfi } {
+    if samples.len() == 0 { return .None }
+    let buf: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let found: i32 = VoiceFfi.ov_detector_accept_command(det.handle, sample_rate.to_i32(), samples, mut buf)
+    if found == 1 {
+        let keyword: str = cbuf_text(buf)
+        match classify_command(keyword) {
+            .Some(command) => .Some(CommandHit { command, keyword }),
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+pub fn Detector.accept_mini(det: Detector, sample_rate: u32, samples: [f32]) -> bool needs { std.mem.Arena, VoiceFfi } {
+    if samples.len() == 0 { return false }
+    let buf: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let found: i32 = VoiceFfi.ov_detector_accept_mini(det.handle, sample_rate.to_i32(), samples, mut buf)
+    if found != 1 { return false }
+    let keyword: str = cbuf_text(buf)
+    std.text.eq_ignore_ascii_case(keyword, "MINI")
+}
+
+pub fn Detector.accept_pending(det: Detector, sample_rate: u32, samples: [f32]) -> Option<VoiceCommand> needs { std.mem.Arena, VoiceFfi } {
+    if samples.len() == 0 { return .None }
+    let buf: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let found: i32 = VoiceFfi.ov_detector_accept_pending(det.handle, sample_rate.to_i32(), samples, mut buf)
+    if found != 1 { return .None }
+    let keyword: str = cbuf_text(buf)
+    pending_command_for_keyword(keyword)
+}
+
+pub fn Detector.reset_wake(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_reset_wake(det.handle)
+}
+
+pub fn Detector.reset_command(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_reset_command(det.handle)
+}
+
+pub fn Detector.reset_mini(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_reset_mini(det.handle)
+}
+
+pub fn Detector.reset_pending(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_reset_pending(det.handle)
+}
+
+pub fn Detector.reset_all(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_reset_all(det.handle)
+}
+
+pub fn Detector.close(det: Detector) needs { VoiceFfi } {
+    VoiceFfi.ov_detector_free(det.handle)
+}

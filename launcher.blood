@@ -1,0 +1,553 @@
+/// Terminal/browser launching for OpenCode and the voice help window.
+namespace opencode.voice
+
+@derive(std.Eq, Copy)
+pub enum LaunchMode {
+    New
+    Mini
+    ChatGpt
+    Claude
+    Continue
+    Help
+}
+
+@derive(std.Eq, Copy)
+pub enum TerminalKind {
+    Kitty
+    Ghostty
+    Alacritty
+    Konsole
+    Gnome
+    WezTerm
+    Ptyxis
+    Foot
+    Xfce
+    Tilix
+    Terminator
+    Xterm
+    GenericDashE
+    XdgExec
+}
+
+pub struct TerminalDef {
+    pub command: str
+    pub aliases: Vec<str>
+    pub kind: TerminalKind
+}
+
+pub struct Terminal {
+    pub program: str
+    pub def: TerminalDef
+}
+
+pub struct RunCommand {
+    pub program: str
+    pub args: Vec<str>
+}
+
+fn owned_names(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+fn make_def(command: str, aliases: [str], kind: TerminalKind) -> TerminalDef {
+    TerminalDef { command: command.clone(), aliases: owned_names(aliases), kind }
+}
+
+/// Known terminals in auto-detection order.
+pub fn terminal_definitions() -> Vec<TerminalDef> {
+    let defs: Vec<TerminalDef> = Vec.with_capacity(14u64)
+    defs.push(make_def("kitty", ["kitty", "xterm-kitty"], .Kitty))
+    defs.push(make_def("ghostty", ["ghostty", "xterm-ghostty", "com.mitchellh.ghostty"], .Ghostty))
+    defs.push(make_def("alacritty", ["alacritty"], .Alacritty))
+    defs.push(make_def("konsole", ["konsole"], .Konsole))
+    defs.push(make_def("gnome-terminal", ["gnome-terminal", "gnome-terminal-server", "org.gnome.terminal"], .Gnome))
+    defs.push(make_def("wezterm", ["wezterm", "wezterm-gui"], .WezTerm))
+    defs.push(make_def("ptyxis", ["ptyxis"], .Ptyxis))
+    defs.push(make_def("foot", ["foot", "footclient"], .Foot))
+    defs.push(make_def("xfce4-terminal", ["xfce4-terminal"], .Xfce))
+    defs.push(make_def("tilix", ["tilix"], .Tilix))
+    defs.push(make_def("terminator", ["terminator"], .Terminator))
+    defs.push(make_def("xterm", ["xterm"], .Xterm))
+    defs.push(make_def("x-terminal-emulator", ["x-terminal-emulator"], .GenericDashE))
+    defs.push(make_def("xdg-terminal-exec", ["xdg-terminal-exec"], .XdgExec))
+    defs
+}
+
+pub fn fallback_order() -> Vec<str> {
+    owned_names([
+        "kitty", "ghostty", "alacritty", "konsole", "gnome-terminal", "wezterm",
+        "ptyxis", "foot", "xfce4-terminal", "tilix", "terminator", "xterm",
+        "x-terminal-emulator",
+    ])
+}
+
+pub fn supported_names() -> Vec<str> {
+    let names: Vec<str> = Vec.with_capacity(14u64)
+    for def in terminal_definitions() {
+        names.push(def.command.clone())
+    }
+    names
+}
+
+pub fn Terminal.name(t: Terminal) -> str {
+    t.def.command.clone()
+}
+
+pub fn RunCommand.shell_line(r: RunCommand) -> str {
+    let out: str = shell_quote(r.program)
+    for arg in r.args.view_of() {
+        out.push(" ")
+        out.push(shell_quote(arg))
+    }
+    out
+}
+
+fn args_from(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}
+
+fn with_run(args: Vec<str>, run: RunCommand) -> Vec<str> {
+    let result: Vec<str> = Vec.with_capacity(args.len() + 1u64 + run.args.len())
+    for a in args.view_of() { result.push(a.clone()) }
+    result.push(run.program.clone())
+    for a in run.args.view_of() { result.push(a.clone()) }
+    result
+}
+
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let info: std.sys.Stat = std.sys.Fs.stat(path)?
+        info.kind is std.sys.FileKind.File && (info.mode & 0o111u16) != 0u16
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn find_in_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which(name, std.sys.WhichMode.AllowScripts)
+}
+
+pub fn definition_by_name(name: str) -> Option<TerminalDef> {
+    for def in terminal_definitions() {
+        if def.command == name {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+pub fn definition_for_alias(value: str) -> Option<TerminalDef> {
+    let name: str = value.clone()
+    let slash: i64 = -1i64
+    for i in 0..value.len() {
+        if value.byte(i) == '/' {
+            slash = i.to_i64()
+        }
+    }
+    if slash >= 0 {
+        name = value[(slash + 1i64).to_u64()..value.len()].clone()
+    }
+    let trimmed: str = name.trim()
+    for def in terminal_definitions() {
+        let found: bool = false
+        for alias in def.aliases.view_of() {
+            if std.text.eq_ignore_ascii_case(alias, trimmed) {
+                found = true
+                break
+            }
+        }
+        if found {
+            return .Some(def.clone())
+        }
+    }
+    .None
+}
+
+fn resolve_program(value: str, definition: TerminalDef) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if value.contains("/") {
+        if is_executable(value) { return .Some(value.clone()) }
+        return .None
+    }
+    find_in_path(definition.command)
+}
+
+fn find_terminal(name: str) -> Option<Terminal> needs { std.sys.Env, std.sys.Fs } {
+    let definition: TerminalDef = match definition_by_name(name) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match find_in_path(name) {
+        .Some(program) => .Some(Terminal { program, def: definition }),
+        .None => .None,
+    }
+}
+
+fn resolve_explicit(value: str) -> Result<Terminal, str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed: str = value.trim()
+    if trimmed.is_empty() {
+        return .Err("terminal name is empty")
+    }
+    let definition: TerminalDef = match definition_for_alias(trimmed) {
+        .Some(d) => d,
+        .None => {
+            let supported: str = ""
+            let names: Vec<str> = supported_names()
+            for i in 0..names.len() {
+                if i > 0 { supported.push(", ") }
+                supported.push(names[i])
+            }
+            return .Err("unsupported terminal emulator '${trimmed}'. Supported: ${supported}")
+        },
+    }
+    match resolve_program(trimmed, definition) {
+        .Some(program) => .Ok(Terminal { program, def: definition }),
+        .None => .Err("terminal emulator '${trimmed}' was not found in PATH or as an executable path"),
+    }
+}
+
+fn env_any(variables: [str]) -> bool needs { std.sys.Env } {
+    for variable in variables {
+        if std.sys.Env.var(variable) is .Some(v) && !v.is_empty() { return true }
+    }
+    false
+}
+
+fn terminal_from_hints() -> Option<Terminal> needs { std.sys.Env, std.sys.Fs } {
+    if env_any(["KITTY_PID", "KITTY_WINDOW_ID"]) { return find_terminal("kitty") }
+    if env_any(["GHOSTTY_RESOURCES_DIR"]) { return find_terminal("ghostty") }
+    if env_any(["ALACRITTY_SOCKET", "ALACRITTY_WINDOW_ID"]) { return find_terminal("alacritty") }
+    if env_any(["WEZTERM_PANE"]) { return find_terminal("wezterm") }
+    if env_any(["KONSOLE_VERSION"]) { return find_terminal("konsole") }
+    .None
+}
+
+fn terminal_from_env(variable: str) -> Option<Terminal> needs { std.sys.Env, std.sys.Fs } {
+    let value: str = match std.sys.Env.var(variable) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if value.is_empty() { return .None }
+    let fields: Vec<str> = std.text.split_whitespace(value)
+    if fields.len() == 0 { return .None }
+    let definition: TerminalDef = match definition_for_alias(fields[0]) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match resolve_program(fields[0], definition) {
+        .Some(program) => .Some(Terminal { program, def: definition }),
+        .None => .None,
+    }
+}
+
+fn terminal_from_environment_program() -> Option<Terminal> needs { std.sys.Env, std.sys.Fs } {
+    let value: str = match std.sys.Env.var("TERM_PROGRAM") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if value.is_empty() { return .None }
+    let definition: TerminalDef = match definition_for_alias(value) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match resolve_program(value, definition) {
+        .Some(program) => .Some(Terminal { program, def: definition }),
+        .None => .None,
+    }
+}
+
+fn terminal_from_term() -> Option<Terminal> needs { std.sys.Env, std.sys.Fs } {
+    let term: str = match std.sys.Env.var("TERM") {
+        .Some(v) => std.text.lower(v),
+        .None => return .None,
+    }
+    if term.is_empty() { return .None }
+    let alias: str = if term.contains("kitty") {
+        "kitty"
+    } else if term.contains("ghostty") {
+        "ghostty"
+    } else if term.starts_with("foot") {
+        "foot"
+    } else if term.contains("alacritty") {
+        "alacritty"
+    } else if term.contains("wezterm") {
+        "wezterm"
+    } else if term.contains("konsole") {
+        "konsole"
+    } else if term.contains("xfce") {
+        "xfce4-terminal"
+    } else if term.contains("tilix") {
+        "tilix"
+    } else if term.contains("terminator") {
+        "terminator"
+    } else if term.contains("ptyxis") {
+        "ptyxis"
+    } else {
+        return .None
+    }
+    find_terminal(alias)
+}
+
+fn xdg_terminal_exec() -> Option<Terminal> needs { std.sys.Host } {
+    let definition: TerminalDef = match definition_by_name("xdg-terminal-exec") {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    let program: str = match find_in_path("xdg-terminal-exec") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let cmd: std.sys.Command = std.sys.command(program)
+    std.sys.arg(mut cmd, "--print-cmd")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, "true")
+    let out_res: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let output: std.sys.Output = match out_res {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    match output.status {
+        std.sys.Exit.Code { code } => if code != 0u8 || output.stdout.is_empty() { return .None },
+        _ => return .None,
+    }
+    .Some(Terminal { program, def: definition })
+}
+
+fn desktop_preferences() -> Vec<str> needs { std.sys.Env } {
+    let desktop: str = match std.sys.Env.var("XDG_CURRENT_DESKTOP") {
+        .Some(v) => std.text.lower(v),
+        .None => return Vec.new<str>(),
+    }
+    if desktop.contains("kde") {
+        return owned_names(["konsole"])
+    }
+    if desktop.contains("gnome") || desktop.contains("unity") || desktop.contains("budgie") || desktop.contains("cinnamon") {
+        return owned_names(["gnome-terminal", "ptyxis"])
+    }
+    if desktop.contains("xfce") {
+        return owned_names(["xfce4-terminal"])
+    }
+    Vec.new<str>()
+}
+
+pub fn detect_terminal(terminal_override: Option<str>) -> Result<Terminal, str> needs { std.sys.Host } {
+    if terminal_override is .Some(value) {
+        return resolve_explicit(value)
+    }
+    if std.sys.Env.var("OPENCODE_VOICE_TERMINAL") is .Some(raw) {
+        let value: str = raw.trim()
+        if !value.is_empty() && !std.text.eq_ignore_ascii_case(value, "auto") {
+            return resolve_explicit(value)
+        }
+    }
+    if terminal_from_env("TERMINAL") is .Some(term) { return .Ok(term) }
+    if terminal_from_hints() is .Some(term) { return .Ok(term) }
+    if terminal_from_environment_program() is .Some(term) { return .Ok(term) }
+    if terminal_from_term() is .Some(term) { return .Ok(term) }
+    if xdg_terminal_exec() is .Some(term) { return .Ok(term) }
+    for name in desktop_preferences() {
+        if find_terminal(name) is .Some(term) { return .Ok(term) }
+    }
+    for name in fallback_order() {
+        if find_terminal(name) is .Some(term) { return .Ok(term) }
+    }
+    let list: str = ""
+    let names: Vec<str> = supported_names()
+    for i in 0..names.len() {
+        if i > 0 { list.push(", ") }
+        list.push(names[i])
+    }
+    .Err("no supported terminal emulator found. Install one of: ${list}. Or set --terminal <NAME> / OPENCODE_VOICE_TERMINAL")
+}
+
+pub fn browser_url(mode: LaunchMode) -> Option<str> {
+    match mode {
+        .ChatGpt => .Some("https://chatgpt.com"),
+        .Claude => .Some("https://claude.ai"),
+        _ => .None,
+    }
+}
+
+pub fn home_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("HOME") {
+        .Some(h) => if h.is_empty() { ".".clone() } else { h },
+        .None => ".".clone(),
+    }
+}
+
+pub fn run_command_for(mode: LaunchMode) -> RunCommand needs { std.sys.Host } {
+    match mode {
+        .Mini => RunCommand { program: "opencode".clone(), args: owned_names(["mini"]) },
+        .ChatGpt => RunCommand { program: "firefox".clone(), args: owned_names(["--new-tab", "https://chatgpt.com"]) },
+        .Claude => RunCommand { program: "firefox".clone(), args: owned_names(["--new-tab", "https://claude.ai"]) },
+        .Continue => RunCommand { program: "opencode".clone(), args: owned_names(["--continue"]) },
+        .Help => match help_script_path() {
+            .Some(script) => RunCommand { program: script, args: Vec.new<str>() },
+            .None => RunCommand { program: "bash".clone(), args: owned_names(["-c", HELP_SCRIPT]) },
+        },
+        .New => RunCommand { program: "opencode".clone(), args: Vec.new<str>() },
+    }
+}
+
+pub fn title(mode: LaunchMode) -> str {
+    match mode {
+        .Help => "OpenCode Voice Help",
+        .Mini => "OpenCode Mini",
+        .ChatGpt => "ChatGPT",
+        .Claude => "Claude",
+        _ => "OpenCode",
+    }
+}
+
+pub fn terminal_args(kind: TerminalKind, title_text: str, workdir: str, run: RunCommand) -> Vec<str> {
+    match kind {
+        .Kitty => with_run(args_from(["--detach", "--title", title_text.clone(), "--directory", workdir.clone()]), run),
+        .Ghostty => with_run(args_from(["--title=${title_text}", "--working-directory=${workdir}", "-e"]), run),
+        .Alacritty => with_run(args_from(["--working-directory", workdir.clone(), "--title", title_text.clone(), "-e"]), run),
+        .Konsole => with_run(args_from(["--separate", "--workdir", workdir.clone(), "--title", title_text.clone(), "-e"]), run),
+        .Gnome => with_run(args_from(["--window", "--title=${title_text}", "--working-directory=${workdir}", "--"]), run),
+        .WezTerm => with_run(args_from(["start", "--cwd", workdir.clone(), "--"]), run),
+        .Ptyxis => with_run(args_from(["--new-window", "--title=${title_text}", "--working-directory", workdir.clone(), "--"]), run),
+        .Foot => with_run(args_from(["--title=${title_text}", "--working-directory=${workdir}"]), run),
+        .Xfce => with_run(args_from(["--title=${title_text}", "--working-directory=${workdir}", "-x"]), run),
+        .Tilix => {
+            let args: Vec<str> = Vec.with_capacity(5u64)
+            args.push("--title=${title_text}")
+            args.push("--working-directory=${workdir}")
+            args.push("-e")
+            args.push(run.shell_line())
+            args
+        },
+        .Terminator => with_run(args_from(["--title=${title_text}", "--working-directory=${workdir}", "-x"]), run),
+        .Xterm => with_run(args_from(["-T", title_text.clone(), "-e"]), run),
+        .GenericDashE => with_run(args_from(["-e"]), run),
+        .XdgExec => with_run(args_from(["--title=${title_text}", "--dir=${workdir}", "--"]), run),
+    }
+}
+
+pub fn shell_quote(value: str) -> str {
+    let safe: bool = !value.is_empty()
+    if safe {
+        for i in 0..value.len() {
+            let c: u8 = value.byte(i)
+            let ok_ascii: bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            let ok_punct: bool = c == '-' || c == '_' || c == '.' || c == '/' || c == ':' || c == '=' || c == '@' || c == '%' || c == '+' || c == ','
+            if !ok_ascii && !ok_punct {
+                safe = false
+                break
+            }
+        }
+    }
+    if safe {
+        return value.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte('\'')
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('\'')
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn help_script_path() -> Option<str> needs { std.sys.Host } {
+    let self_res: std.Result<str, std.sys.IoError> = try { .Ok(std.sys.Process.self_path()?) } catch { e => .Err(e) }
+    if self_res is .Ok(self_path) && !self_path.is_empty() {
+        let parent: str = try { std.path.parent(self_path)? } catch { std.NotFound { .. } => "" }
+        if !parent.is_empty() {
+            let script: str = std.path.join(parent, "opencode-voice-help")
+            if is_regular_file(script) { return .Some(script) }
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && !home.is_empty() {
+        let script: str = std.path.join(home, ".local/bin/opencode-voice-help")
+        if is_regular_file(script) { return .Some(script) }
+    }
+    .None
+}
+
+fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn spawn_detached(program: str, args: Vec<str>, cwd: str) -> Result<(), std.sys.IoError> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for arg in args.view_of() { std.sys.arg(mut cmd, arg) }
+    if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }
+    let options: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    let spawn_res: std.Result<std.sys.IoChild, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.spawn_io(cmd, options)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let child: std.sys.IoChild = match spawn_res {
+        .Ok(c) => c,
+        .Err(e) => return .Err(e),
+    }
+    match std.sys.IoChild.detach(move child) {
+        std.Result.Ok { value: _ } => .Ok(()),
+        std.Result.Err { error: std.sys.IoDetachError { child: leftover, error } } => {
+            std.sys.IoChild.abort(move leftover)
+            .Err(error)
+        },
+    }
+}
+
+fn launch_firefox(url: str) -> Result<str, str> needs { std.sys.Host } {
+    let firefox: str = match find_in_path("firefox") {
+        .Some(p) => p,
+        .None => return .Err("Firefox was not found in PATH. Install Firefox or add it to PATH"),
+    }
+    match spawn_detached(firefox, owned_names(["--new-tab", url.clone()]), home_dir()) {
+        .Ok(_) => .Ok("Firefox".clone()),
+        .Err(e) => .Err("could not start Firefox: ${std.text.show(e)}"),
+    }
+}
+
+pub fn launch(mode: LaunchMode, terminal_override: Option<str>) -> Result<str, str> needs { std.sys.Host } {
+    if browser_url(mode) is .Some(url) {
+        return launch_firefox(url)
+    }
+    let term: Terminal = detect_terminal(terminal_override)?
+    let run: RunCommand = run_command_for(mode)
+    let args: Vec<str> = terminal_args(term.def.kind, title(mode), home_dir(), run)
+    match spawn_detached(term.program, args, home_dir()) {
+        .Ok(_) => .Ok(term.name()),
+        .Err(e) => .Err("could not start ${term.name()}: ${std.text.show(e)}"),
+    }
+}
+
+pub fn launch_action(mode: LaunchMode) -> str {
+    match mode {
+        .New => "open OpenCode",
+        .Mini => "open OpenCode mini",
+        .ChatGpt => "open ChatGPT in Firefox",
+        .Claude => "open Claude in Firefox",
+        .Continue => "open OpenCode with --continue",
+        .Help => "open the voice command help",
+    }
+}

@@ -1,0 +1,100 @@
+/// Cancellable desktop-notification countdown for the listening window.
+namespace opencode.voice
+
+pub struct ListeningNotice {
+    pub active: bool
+    pub remaining: i32
+    pub next_update_ns: u64
+    pub notification_id: str
+}
+
+pub fn listening_body(remaining: i32) -> str {
+    "I'm listening... ${remaining}\nSay open, open mini, mini, open ChatGPT, open Claude,\ndictate, open Hex, continue/resume, stop, help, or never mind. No command cancels.".clone()
+}
+
+pub fn listening_args(remaining: i32, notification_id: str) -> Vec<str> {
+    let args: Vec<str> = Vec.with_capacity(10u64)
+    args.push("--app-name=opencode-voice".clone())
+    args.push("--urgency=normal".clone())
+    args.push("--expire-time=1500".clone())
+    args.push("--print-id".clone())
+    if !notification_id.is_empty() {
+        args.push("--replace-id".clone())
+        args.push(notification_id.clone())
+    }
+    args.push("OpenCode Voice".clone())
+    args.push(listening_body(remaining))
+    args
+}
+
+fn show_countdown(mut notice: ListeningNotice, remaining: i32) needs { std.sys.Host } {
+    let args: Vec<str> = listening_args(remaining, notice.notification_id)
+    let cmd: std.sys.Command = std.sys.command("notify-send")
+    for arg in args.view_of() {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let out_res: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let output: std.sys.Output = match out_res {
+        .Ok(o) => o,
+        .Err(_) => {
+            notice.active = false
+            return
+        },
+    }
+    match output.status {
+        std.sys.Exit.Code { code } => if code != 0u8 {
+            notice.active = false
+            return
+        },
+        _ => {
+            notice.active = false
+            return
+        },
+    }
+    let printed: str = output.stdout.trim()
+    if !printed.is_empty() {
+        notice.notification_id = printed
+    }
+}
+
+pub fn ListeningNotice.start(seconds: i32) -> ListeningNotice needs { std.sys.Host } {
+    let notice: ListeningNotice = ListeningNotice {
+        active: seconds > 0,
+        remaining: seconds,
+        next_update_ns: 0u64,
+        notification_id: "",
+    }
+    if seconds <= 0 {
+        notice.active = false
+        return notice
+    }
+    show_countdown(mut notice, seconds)
+    if notice.active {
+        notice.next_update_ns = std.sys.Clock.now() + 1_000_000_000u64
+        notice.remaining = seconds - 1
+    }
+    notice
+}
+
+pub fn ListeningNotice.tick(mut notice: ListeningNotice, now_ns: u64) needs { std.sys.Host } {
+    if !notice.active || notice.remaining < 1 || now_ns < notice.next_update_ns {
+        return
+    }
+    let shown_remaining: i32 = notice.remaining
+    show_countdown(mut notice, shown_remaining)
+    notice.remaining -= 1
+    notice.next_update_ns = notice.next_update_ns + 1_000_000_000u64
+    if notice.remaining < 1 {
+        notice.active = false
+    }
+}
+
+pub fn ListeningNotice.cancel(mut notice: ListeningNotice) {
+    notice.active = false
+    notice.remaining = 0
+}

@@ -1,0 +1,90 @@
+/// Microphone capture through the miniaudio C shim.
+namespace opencode.voice
+
+pub const CAPTURE_SAMPLE_RATE: u32 = 16000
+
+pub struct Capture {
+    pub handle: std.ffi.MutPtr<u8>
+    pub sample_rate: u32
+    pub device_name: str
+}
+
+pub fn list_devices() -> Result<Vec<str>, str> needs { std.mem.Arena, VoiceFfi } {
+    let err: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let probe: std.ffi.MutPtr<u8> = match VoiceFfi.ov_audio_probe_new(mut err) {
+        .Some(p) => p,
+        .None => {
+            let message: str = cbuf_text(err)
+            return .Err(if message.is_empty() { "could not initialize audio".clone() } else { message })
+        },
+    }
+    let count: i32 = VoiceFfi.ov_audio_probe_count(probe)
+    let names: Vec<str> = Vec.with_capacity(if count > 0 { count.to_u64() } else { 0u64 })
+    let i: i32 = 0
+    while i < count {
+        let name_buf: [u8] = std.slice.new<u8>(512u64, 0u8)
+        let _ = VoiceFfi.ov_audio_probe_name(probe, i, mut name_buf)
+        names.push(cbuf_text(name_buf))
+        i += 1
+    }
+    VoiceFfi.ov_audio_probe_free(probe)
+    .Ok(names)
+}
+
+pub fn open_capture(device_query: Option<str>) -> Result<Capture, str> needs { std.mem.Arena, VoiceFfi, std.sys.Stdio } {
+    let out_name: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let err: [u8] = std.slice.new<u8>(512u64, 0u8)
+    let matches: i32 = 0
+    let query_c: std.Result<Option<std.ffi.CStr>, std.Malformed> = try {
+        match device_query {
+            .Some(q) => {
+                let c: std.ffi.CStr = std.ffi.CStr.from_str(q)?
+                .Ok(.Some(c))
+            },
+            .None => .Ok(.None),
+        }
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0 }),
+    }
+    let query: Option<std.ffi.CStr> = match query_c {
+        .Ok(q) => q,
+        .Err(_) => return .Err("device name contains a NUL byte"),
+    }
+    let opened: Option<std.ffi.MutPtr<u8>> = VoiceFfi.ov_audio_capture_open(
+        query, CAPTURE_SAMPLE_RATE, mut out_name, mut matches, mut err,
+    )
+    let handle: std.ffi.MutPtr<u8> = match opened {
+        .Some(h) => h,
+        .None => {
+            let message: str = cbuf_text(err)
+            return .Err(if message.is_empty() { "could not open audio input".clone() } else { message })
+        },
+    }
+    let name: str = cbuf_text(out_name)
+    if device_query is .Some(q) && matches > 1 {
+        logf("note: more than one input device matches \"${q}\"; using ${name}")
+    }
+    let sample_rate: u32 = VoiceFfi.ov_audio_capture_sample_rate(handle)
+    .Ok(Capture { handle, sample_rate: if sample_rate == 0 { CAPTURE_SAMPLE_RATE } else { sample_rate }, device_name: name })
+}
+
+pub fn Capture.read(cap: Capture, mut out: [f32]) -> u64 needs { VoiceFfi } {
+    let n: i32 = VoiceFfi.ov_audio_capture_read(cap.handle, mut out)
+    if n <= 0 { 0u64 } else { n.to_u64() }
+}
+
+pub fn Capture.drain(cap: Capture) needs { VoiceFfi } {
+    VoiceFfi.ov_audio_capture_drain(cap.handle)
+}
+
+pub fn Capture.sample_rate(cap: Capture) -> u32 {
+    cap.sample_rate
+}
+
+pub fn Capture.device_name(cap: Capture) -> str {
+    cap.device_name.clone()
+}
+
+pub fn Capture.close(cap: Capture) needs { VoiceFfi } {
+    VoiceFfi.ov_audio_capture_close(cap.handle)
+}

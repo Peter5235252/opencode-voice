@@ -12,54 +12,42 @@ permissions:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
-    container: archlinux:latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Install build dependencies
         run: |
-          pacman -Syu --noconfirm --needed \
-            base-devel \
-            go \
-            git \
-            ca-certificates
+          sudo apt-get update
+          sudo apt-get install -y \
+            ca-certificates curl tar bzip2 clang
 
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Mark workspace safe for Go VCS stamping
-        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-
-      - name: Cache Go modules
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: ${{ runner.os }}-go-${{ hashFiles('**/go.sum') }}
-          restore-keys: |
-            ${{ runner.os }}-go-
-
-      - name: Format
+      - name: Install Blood 0.0.19
         run: |
-          unformatted="$(gofmt -l .)"
-          if [ -n "$unformatted" ]; then
-            printf 'gofmt needed for:\n%s\n' "$unformatted" >&2
-            exit 1
-          fi
-          bash -n scripts/opencode-voice-help.sh
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          BLOOD_VERSION=0.0.19 sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Vet
-        run: go vet ./...
+      - name: Fetch native dependencies
+        run: bash scripts/fetch-deps.sh
+
+      - name: Shell syntax
+        run: bash -n scripts/opencode-voice-help.sh scripts/fetch-deps.sh install.sh
+
+      - name: Check
+        run: BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood check
 
       - name: Test
-        run: go test ./...
+        run: BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood test
 
       - name: Build
         env:
-          CGO_LDFLAGS: "-Wl,-rpath,$ORIGIN/../lib/opencode-voice"
+          BLOOD_CC: ${{ github.workspace }}/tools/clang-wrap
+          OPENCODE_VOICE_DEV_RPATH: "0"
         run: |
           mkdir -p dist
-          go build -trimpath -ldflags "-s -w" -o dist/opencode-voice .
+          blood build opencode.voice.main -o dist/opencode-voice
 
       - name: Package
         run: |
@@ -69,8 +57,8 @@ jobs:
           cp scripts/opencode-voice-help.sh dist/opencode-voice-help
           chmod +x dist/opencode-voice-help
           cp README.md LICENSE dist/
-          LIBDIR="$(go env GOMODCACHE)/github.com/k2-fsa/sherpa-onnx-go-linux/v2@v2.0.4/lib/x86_64-unknown-linux-gnu"
-          cp "$LIBDIR/libsherpa-onnx-c-api.so" "$LIBDIR/libonnxruntime.so" dist/lib/
+          cp vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.so dist/lib/
+          cp vendor/sherpa-onnx/lib/libonnxruntime.so dist/lib/
           tar -C dist -czf "opencode-voice-${NAME}-x86_64-linux.tar.gz" .
 
       - name: Upload artifact

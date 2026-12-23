@@ -1,0 +1,143 @@
+/// OpenCode integration: interrupting active OpenCode sessions via its CLI API.
+namespace opencode.voice
+
+pub struct StopReport {
+    pub active: u64
+    pub interrupted: u64
+    pub errors: Vec<str>
+}
+
+fn exit_is_zero(status: std.sys.Exit) -> bool {
+    match status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn opencode_api(args: Vec<str>) -> Result<str, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("opencode")
+    for arg in args.view_of() {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let run_res: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let output: std.sys.Output = match run_res {
+        .Ok(o) => o,
+        .Err(e) => return .Err("could not run opencode: ${std.text.show(e)}"),
+    }
+    if exit_is_zero(output.status) {
+        return .Ok(output.stdout)
+    }
+    let invocation: str = std.text.join(args, " ")
+    let stderr: str = output.stderr.trim()
+    if !stderr.is_empty() {
+        .Err("opencode ${invocation} failed: ${stderr}")
+    } else {
+        .Err("opencode ${invocation} failed")
+    }
+}
+
+pub fn parse_active_sessions(output: str) -> Result<Vec<str>, str> {
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let kind_res: std.Result<std.json.Kind, std.json.Bad> = try {
+        std.Result.Ok(root.kind()?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let root_kind: std.json.Kind = match kind_res {
+        .Ok(k) => k,
+        .Err(_) => return .Err("invalid response from opencode"),
+    }
+    if !(root_kind is std.json.Kind.Object) {
+        return .Err("invalid response from opencode: expected a JSON object")
+    }
+    let data_res: std.Result<Option<std.json.Cursor>, std.json.Bad> = try {
+        std.Result.Ok(root.opt_field("data")?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let data_opt: Option<std.json.Cursor> = match data_res {
+        .Ok(d) => d,
+        .Err(_) => return .Err("invalid response from opencode"),
+    }
+    let data: std.json.Cursor = match data_opt {
+        .Some(d) => d,
+        .None => return .Err("opencode did not return an active-session map"),
+    }
+    let dkind_res: std.Result<std.json.Kind, std.json.Bad> = try {
+        std.Result.Ok(data.kind()?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let data_kind: std.json.Kind = match dkind_res {
+        .Ok(k) => k,
+        .Err(_) => return .Err("invalid response from opencode"),
+    }
+    if data_kind is std.json.Kind.Null {
+        return .Err("opencode did not return an active-session map")
+    }
+    if !(data_kind is std.json.Kind.Object) {
+        return .Err("invalid response from opencode: data is not an object")
+    }
+    let sessions: Vec<str> = Vec.new<str>()
+    let cursor: std.json.Cursor = data
+    let ok: bool = try {
+        while cursor.next_field()? is .Some(f) {
+            sessions.push(f.key_str()?)
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        return .Err("invalid response from opencode")
+    }
+    .Ok(sessions)
+}
+
+pub fn parse_interrupted(output: str) -> bool {
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let res: std.Result<Option<bool>, std.json.Bad> = try {
+        std.Result.Ok(root.opt_bool("interrupted")?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match res {
+        .Ok(value) => value ?? false,
+        .Err(_) => false,
+    }
+}
+
+pub fn stop_active_sessions() -> Result<StopReport, str> needs { std.sys.Process } {
+    let output: str = opencode_api(owned_args(["api", "GET", "/api/session/active"]))?
+    let session_ids: Vec<str> = parse_active_sessions(output)?
+    let report: StopReport = StopReport {
+        active: session_ids.len(),
+        interrupted: 0u64,
+        errors: Vec.new<str>(),
+    }
+    for session_id in session_ids.view_of() {
+        let path: str = "/api/session/${session_id}/interrupt"
+        match opencode_api(owned_args(["api", "POST", path])) {
+            .Ok(interrupted) => {
+                if parse_interrupted(interrupted) {
+                    report.interrupted += 1u64
+                }
+            },
+            .Err(e) => report.errors.push(e),
+        }
+    }
+    .Ok(report)
+}
+
+fn owned_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}

@@ -16,16 +16,20 @@ OpenCode Voice - voice commands
   "Hey, OpenCode, continue"    Resume the last session (opencode --continue)
   "Hey, OpenCode, resume"      Alias for continue
   "Hey, OpenCode, stop"        Interrupt the active OpenCode response
+  "Hey, OpenCode, dictate"     Toggle Hex voice dictation
+  "Hey, OpenCode, open Hex"    Open Hex (starts it if needed)
   "Hey, OpenCode, help"        Show this help window
   "Hey, OpenCode, never mind"  Cancel the countdown and do nothing
 
 After "Hey, OpenCode", say open, open mini, mini, open ChatGPT, open Claude,
-continue/resume, stop, help, or never mind within five seconds. If no command
-is heard, the countdown cancels without opening OpenCode.
+continue/resume, stop, dictate, open Hex, help, or never mind within five
+seconds. If no command is heard, the countdown cancels without opening
+OpenCode.
 
 The microphone audio is processed entirely offline by the local wake-word
-model. Only "opencode-voice" and the local OpenCode API are used; no audio or
-text is sent to a cloud service.
+model. Only "opencode-voice", the local OpenCode API, and the local `hex`
+CLI are used; no audio or text is sent to a cloud service. While Hex is
+recording a dictation, opencode-voice yields instead of acting on wake words.
 
 Service commands
 ----------------

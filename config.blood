@@ -1,0 +1,224 @@
+/// Command-line parsing and configuration.
+namespace opencode.voice
+
+pub const VERSION: str = "0.8.0"
+
+pub const USAGE: str = r#"opencode-voice - launch or control OpenCode with your voice
+
+VOICE COMMANDS:
+    "Hey, OpenCode"                 Listen for 5 seconds, then cancel if no command is heard
+    "Hey, OpenCode, open"           Open OpenCode
+    "Hey, OpenCode, open mini"      Run opencode mini
+    "Hey, OpenCode, mini"           Run opencode mini
+    "Hey, OpenCode, open ChatGPT"   Open ChatGPT in Firefox
+    "Hey, OpenCode, open Claude"    Open Claude in Firefox
+    "Hey, OpenCode, continue"       Resume the last session (opencode --continue)
+    "Hey, OpenCode, resume"         Alias for continue
+    "Hey, OpenCode, stop"           Interrupt the active OpenCode response
+    "Hey, OpenCode, dictate"        Toggle Hex voice dictation
+    "Hey, OpenCode, open Hex"       Open Hex (starts it if needed)
+    "Hey, OpenCode, help"           Show the voice command help in a new terminal
+    "Hey, OpenCode, never mind"     Cancel the countdown and do nothing
+
+USAGE:
+    opencode-voice [OPTIONS]
+
+OPTIONS:
+    --model-dir <DIR>   Directory containing the sherpa-onnx KWS model
+    --device <NAME>     Input device name (case-insensitive substring)
+    --terminal <NAME>   Terminal emulator to use (default: auto-detect)
+    --threshold <0-1>   Keyword confidence threshold (default: 0.15)
+    --energy-gate <RMS> Skip wake decoding below this RMS (0 disables, default: 0.003)
+    --cooldown <SECS>   Ignore repeated launches for this long (default: 4)
+    --wav <FILE>        Test a WAV file instead of listening to the microphone
+    --dry-run           Detect and log, but do not launch a terminal or browser or change Hex
+    --list-devices      List available audio input devices and exit
+    -h, --help          Print this help and exit
+    -V, --version       Print the version and exit
+
+ENVIRONMENT:
+    XDG_DATA_HOME       Used to find the default model directory
+    OPENCODE_VOICE_TERMINAL
+                        Preferred terminal emulator; same names as --terminal
+
+The microphone audio never leaves this machine. The wake-word model runs
+entirely offline through sherpa-onnx. Hex integration uses the local `hex`
+CLI only when a Hex voice command is spoken, and yields while Hex records.
+"#
+
+pub struct Config {
+    pub model_dir: str
+    pub device: Option<str>
+    pub terminal: Option<str>
+    pub threshold: f32
+    pub energy_gate: f32
+    pub cooldown_ns: u64
+    pub wav: str
+    pub dry_run: bool
+}
+
+@derive(Copy)
+pub enum CommandKind {
+    Run
+    ListDevices
+    Help
+    Version
+}
+
+pub struct ParsedCommand {
+    pub kind: CommandKind
+    pub config: Config
+}
+
+pub const DEFAULT_THRESHOLD: f32 = 0.15
+pub const DEFAULT_ENERGY_GATE: f32 = 0.003
+pub const DEFAULT_COOLDOWN_NS: u64 = 4_000_000_000
+
+pub fn default_model_dir() -> str needs { std.sys.Env } {
+    let data_home: str = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if v.is_empty() {
+            match std.sys.Env.var("HOME") {
+                .Some(home) => if home.is_empty() { "." } else { std.path.join(home, ".local/share") },
+                .None => ".",
+            }
+        } else {
+            v
+        },
+        .None => match std.sys.Env.var("HOME") {
+            .Some(home) => if home.is_empty() { "." } else { std.path.join(home, ".local/share") },
+            .None => ".",
+        },
+    }
+    std.path.join(data_home, "opencode-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01")
+}
+
+pub fn default_config() -> Config needs { std.sys.Env } {
+    Config {
+        model_dir: default_model_dir(),
+        device: .None,
+        terminal: .None,
+        threshold: DEFAULT_THRESHOLD,
+        energy_gate: DEFAULT_ENERGY_GATE,
+        cooldown_ns: DEFAULT_COOLDOWN_NS,
+        wav: "",
+        dry_run: false,
+    }
+}
+
+fn parse_float(value: str) -> Option<f64> {
+    try { .Some(std.num.parse_f64(value)?) } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+fn parse_threshold(value: str) -> Result<f32, str> {
+    let parsed: f64 = match parse_float(value) {
+        .Some(v) => v,
+        .None => return .Err("invalid threshold: ${value}"),
+    }
+    if parsed < 0.0 || parsed > 1.0 {
+        return .Err("threshold must be between 0 and 1: ${value}")
+    }
+    .Ok(parsed.to_f32())
+}
+
+fn parse_energy_gate(value: str) -> Result<f32, str> {
+    let parsed: f64 = match parse_float(value) {
+        .Some(v) => v,
+        .None => return .Err("invalid energy gate: ${value}"),
+    }
+    if parsed < 0.0 || parsed > 1.0 {
+        return .Err("energy gate must be between 0 and 1: ${value}")
+    }
+    .Ok(parsed.to_f32())
+}
+
+fn parse_cooldown(value: str) -> Result<u64, str> {
+    let seconds: f64 = match parse_float(value) {
+        .Some(v) => v,
+        .None => return .Err("invalid cooldown: ${value}"),
+    }
+    if seconds < 0.0 || seconds > 60.0 {
+        return .Err("cooldown must be between 0 and 60 seconds: ${value}")
+    }
+    let ns: f64 = seconds * 1_000_000_000.0
+    if ns <= 0.0 { return .Ok(0u64) }
+    .Ok(ns.to_u64())
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<ParsedCommand, str> needs { std.sys.Env } {
+    let cfg: Config = default_config()
+    let i: u64 = 0
+    while i < args.len() {
+        let flag: str = args[i]
+        if flag == "-h" || flag == "--help" {
+            return .Ok(ParsedCommand { kind: .Help, config: cfg })
+        } else if flag == "-V" || flag == "--version" {
+            return .Ok(ParsedCommand { kind: .Version, config: cfg })
+        } else if flag == "--list-devices" {
+            return .Ok(ParsedCommand { kind: .ListDevices, config: cfg })
+        } else if flag == "--dry-run" {
+            cfg.dry_run = true
+            i += 1
+        } else if flag == "--model-dir" {
+            if i + 1 >= args.len() {
+                return .Err("--model-dir requires a value")
+            }
+            cfg.model_dir = args[i + 1].clone()
+            i += 2
+        } else if flag == "--device" {
+            if i + 1 >= args.len() {
+                return .Err("--device requires a value")
+            }
+            cfg.device = .Some(args[i + 1].clone())
+            i += 2
+        } else if flag == "--terminal" {
+            if i + 1 >= args.len() {
+                return .Err("--terminal requires a value")
+            }
+            let value: str = args[i + 1]
+            if std.text.eq_ignore_ascii_case(value, "auto") {
+                cfg.terminal = .None
+            } else {
+                cfg.terminal = .Some(value.clone())
+            }
+            i += 2
+        } else if flag == "--threshold" {
+            if i + 1 >= args.len() {
+                return .Err("--threshold requires a value")
+            }
+            cfg.threshold = match parse_threshold(args[i + 1]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            i += 2
+        } else if flag == "--energy-gate" {
+            if i + 1 >= args.len() {
+                return .Err("--energy-gate requires a value")
+            }
+            cfg.energy_gate = match parse_energy_gate(args[i + 1]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            i += 2
+        } else if flag == "--cooldown" {
+            if i + 1 >= args.len() {
+                return .Err("--cooldown requires a value")
+            }
+            cfg.cooldown_ns = match parse_cooldown(args[i + 1]) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(e),
+            }
+            i += 2
+        } else if flag == "--wav" {
+            if i + 1 >= args.len() {
+                return .Err("--wav requires a value")
+            }
+            cfg.wav = args[i + 1].clone()
+            i += 2
+        } else {
+            return .Err("unknown argument: ${flag}")
+        }
+    }
+    .Ok(ParsedCommand { kind: .Run, config: cfg })
+}

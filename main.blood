@@ -1,0 +1,368 @@
+/// opencode-voice: offline wake-word launcher for OpenCode, with Hex integration.
+namespace opencode.voice
+
+pub const LISTEN_WINDOW_NS: u64 = 5_000_000_000u64
+pub const WAKE_ECHO_GUARD_NS: u64 = 300_000_000u64
+pub const OPEN_MINI_GRACE_NS: u64 = 1_000_000_000u64
+pub const OPEN_SILENCE_GRACE_NS: u64 = 500_000_000u64
+pub const STOP_COOLDOWN_NS: u64 = 1_000_000_000u64
+pub const OPEN_VOICE_RMS: f32 = 0.005
+pub const AUDIO_CHUNK: u64 = 1600u64
+
+pub struct ListenerState {
+    pub active: bool
+    pub until_ns: u64
+    pub notice: ListeningNotice
+    pub ignore_open_until_ns: u64
+    pub pending_open: bool
+    pub pending_open_at_ns: u64
+    pub pending_silence_set: bool
+    pub pending_silence_at_ns: u64
+    pub history: Vec<f32>
+}
+
+pub fn ListenerState.new() -> ListenerState {
+    ListenerState {
+        active: false,
+        until_ns: 0u64,
+        notice: ListeningNotice { active: false, remaining: 0, next_update_ns: 0u64, notification_id: "" },
+        ignore_open_until_ns: 0u64,
+        pending_open: false,
+        pending_open_at_ns: 0u64,
+        pending_silence_set: false,
+        pending_silence_at_ns: 0u64,
+        history: Vec.new<f32>(),
+    }
+}
+
+pub fn ListenerState.finish(mut l: ListenerState) {
+    l.notice.cancel()
+    l.active = false
+    l.until_ns = 0u64
+    l.ignore_open_until_ns = 0u64
+    l.pending_open = false
+    l.pending_open_at_ns = 0u64
+    l.pending_silence_set = false
+    l.pending_silence_at_ns = 0u64
+    l.history.clear()
+}
+
+pub fn run(cfg: Config) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    if !cfg.wav.is_empty() {
+        return run_wav(cfg)
+    }
+
+    logf("loading wake-word model from ${cfg.model_dir}")
+    let capture: Capture = open_capture(cfg.device)?
+    let detector_res: Result<Detector, str> = Detector.new(cfg.model_dir, cfg.threshold, capture.sample_rate)
+    let detector: Detector = match detector_res {
+        .Ok(d) => d,
+        .Err(e) => {
+            capture.close()
+            return .Err(e)
+        },
+    }
+    let gate: WakeGate = WakeGate.new(capture.sample_rate, cfg.energy_gate)
+    let gate_status: str = if cfg.energy_gate > 0.0 {
+        std.text.fmt_f64_fixed(cfg.energy_gate.to_f64(), 3)
+    } else {
+        "off".clone()
+    }
+    let threshold_text: str = std.text.fmt_f64_fixed(cfg.threshold.to_f64(), 2)
+    logf("ready | device: ${capture.device_name} | input: ${capture.sample_rate.to_u64()} Hz | threshold: ${threshold_text} | gate: ${gate_status} | listening for \"Hey, OpenCode\"")
+
+    let buffer: [f32] = std.slice.new<f32>(AUDIO_CHUNK, 0.0)
+    let state: ListenerState = ListenerState.new()
+    state.history = Vec.with_capacity(capture.sample_rate.to_u64() * 2u64)
+    let sample_rate: u32 = capture.sample_rate
+
+    while true {
+        let now: u64 = std.sys.Clock.now()
+        let count: u64 = capture.read(mut buffer)
+
+        if count > 0u64 {
+            let chunk: [f32] = buffer[0..count]
+
+            if state.active {
+                if !state.pending_open {
+                    push_pending_history(mut state.history, chunk, sample_rate)
+                }
+
+                if detector.accept_mini(sample_rate, chunk) {
+                    state.finish()
+                    logf("command detected: MINI (mini)")
+                    execute_and_cooldown(.Mini, cfg, detector, capture)
+                    continue
+                }
+
+                if state.pending_open {
+                    if detector.accept_pending(sample_rate, chunk) is .Some(cmd) {
+                        state.finish()
+                        logf("command detected: ${command_label(cmd)} (${command_name(cmd)})")
+                        execute_and_cooldown(cmd, cfg, detector, capture)
+                        continue
+                    }
+                    if audio_rms(chunk) > OPEN_VOICE_RMS {
+                        state.pending_silence_set = true
+                        state.pending_silence_at_ns = now + OPEN_SILENCE_GRACE_NS
+                    }
+                } else if detector.accept_command(sample_rate, chunk) is .Some(hit) {
+                    let cmd: VoiceCommand = hit.command
+                    if cmd == .Open && state.ignore_open_until_ns != 0u64 && now < state.ignore_open_until_ns {
+                        logf("ignored OPEN from the wake phrase; still listening")
+                        continue
+                    }
+
+                    if cmd == .Open {
+                        state.pending_open = true
+                        state.pending_open_at_ns = now + OPEN_MINI_GRACE_NS
+                        state.pending_silence_set = true
+                        state.pending_silence_at_ns = now + OPEN_SILENCE_GRACE_NS
+                        detector.reset_pending()
+
+                        if detector.accept_pending(sample_rate, state.history.view_of()) is .Some(pending) {
+                            state.finish()
+                            logf("command detected: ${command_label(pending)} (${command_name(pending)})")
+                            execute_and_cooldown(pending, cfg, detector, capture)
+                            continue
+                        }
+
+                        state.history.clear()
+                        if audio_rms(chunk) > OPEN_VOICE_RMS {
+                            state.pending_silence_at_ns = now + OPEN_SILENCE_GRACE_NS
+                        }
+                        logf("OPEN heard; waiting briefly for MINI, ChatGPT, Claude, or Hex")
+                        continue
+                    }
+
+                    state.finish()
+                    logf("command detected: ${command_label(cmd)} (${command_name(cmd)})")
+                    execute_and_cooldown(cmd, cfg, detector, capture)
+                    continue
+                }
+            } else {
+                let (action, samples): (GateAction, Vec<f32>) = gate.filter(chunk)
+                match action {
+                    .Skip => {},
+                    .Deactivate => detector.reset_wake(),
+                    .Feed => {
+                        if detector.accept_wake(sample_rate, samples.view_of()) is .Some(detection) {
+                            if hex_is_recording() {
+                                logf("Hex is recording; ignoring wake phrase")
+                                gate.reset()
+                                detector.reset_all()
+                            } else {
+                                logf("wake phrase detected: ${detection.keyword} | listening for 5 seconds")
+                                state.active = true
+                                state.until_ns = now + LISTEN_WINDOW_NS
+                                state.notice = ListeningNotice.start(5)
+                                state.ignore_open_until_ns = now + WAKE_ECHO_GUARD_NS
+                                state.pending_open = false
+                                state.pending_open_at_ns = 0u64
+                                state.pending_silence_set = false
+                                state.pending_silence_at_ns = 0u64
+                                state.history.clear()
+                                detector.reset_command()
+                                detector.reset_mini()
+                                detector.reset_pending()
+                                gate.reset()
+                            }
+                        }
+                    },
+                }
+            }
+        }
+
+        state.notice.tick(now)
+
+        let open_due: bool = state.pending_open && now >= state.pending_open_at_ns
+        let silence_due: bool = state.pending_silence_set && now >= state.pending_silence_at_ns
+        if open_due || silence_due {
+            state.finish()
+            logf("command detected: OPEN (open)")
+            execute_and_cooldown(.Open, cfg, detector, capture)
+            continue
+        }
+
+        if state.active && now >= state.until_ns {
+            state.finish()
+            detector.reset_command()
+            logf("no command within 5 seconds; canceled")
+            continue
+        }
+
+        if count == 0u64 {
+            reap_detached_children()
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    .Ok(())
+}
+
+fn execute_and_cooldown(
+    cmd: VoiceCommand,
+    cfg: Config,
+    detector: Detector,
+    capture: Capture,
+) needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    let cooldown_ns: u64 = execute(cmd, cfg)
+    detector.reset_all()
+    capture.drain()
+    if cooldown_ns > 0u64 {
+        std.time.sleep(std.time.nanos(cooldown_ns))
+        capture.drain()
+    }
+}
+
+fn execute(cmd: VoiceCommand, cfg: Config) -> u64 needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    match cmd {
+        .Wake => {
+            logf("wake phrase without a command; canceled")
+            0u64
+        },
+        .Open => {
+            launch_mode(.New, cfg)
+            cfg.cooldown_ns
+        },
+        .Mini => {
+            launch_mode(.Mini, cfg)
+            cfg.cooldown_ns
+        },
+        .ChatGpt => {
+            launch_mode(.ChatGpt, cfg)
+            cfg.cooldown_ns
+        },
+        .Claude => {
+            launch_mode(.Claude, cfg)
+            cfg.cooldown_ns
+        },
+        .Continue => {
+            launch_mode(.Continue, cfg)
+            cfg.cooldown_ns
+        },
+        .Help => {
+            launch_mode(.Help, cfg)
+            cfg.cooldown_ns
+        },
+        .Stop => {
+            stop_sessions(cfg)
+            STOP_COOLDOWN_NS
+        },
+        .NeverMind => {
+            logf("never mind: canceled the listening window")
+            0u64
+        },
+        .Dictate => {
+            dictate(cfg)
+            cfg.cooldown_ns
+        },
+        .OpenHex => {
+            open_hex_action(cfg)
+            cfg.cooldown_ns
+        },
+    }
+}
+
+fn launch_mode(mode: LaunchMode, cfg: Config) needs { std.sys.Host } {
+    let action: str = launch_action(mode)
+    if cfg.dry_run {
+        logf("dry run: would ${action}")
+        return
+    }
+    match launch(mode, cfg.terminal) {
+        .Ok(terminal) => logf("launched ${action} via ${terminal}"),
+        .Err(e) => logf("${e}"),
+    }
+}
+
+fn stop_sessions(cfg: Config) needs { std.sys.Host } {
+    if cfg.dry_run {
+        logf("dry run: would interrupt active OpenCode sessions")
+        return
+    }
+    match stop_active_sessions() {
+        .Ok(report) => {
+            if report.active == 0u64 {
+                logf("stop: no active OpenCode response")
+                return
+            }
+            logf("stop: interrupted ${report.interrupted}/${report.active} active session(s)")
+            for e in report.errors.view_of() {
+                logf("stop: ${e}")
+            }
+        },
+        .Err(e) => logf("stop failed: ${e}"),
+    }
+}
+
+fn dictate(cfg: Config) needs { std.sys.Host } {
+    if cfg.dry_run {
+        logf("dry run: would toggle Hex dictation")
+        return
+    }
+    match toggle_hex_dictation() {
+        .Ok(message) => logf("dictate: ${message}"),
+        .Err(e) => logf("dictate failed: ${e}"),
+    }
+}
+
+fn open_hex_action(cfg: Config) needs { std.sys.Host } {
+    if cfg.dry_run {
+        logf("dry run: would open Hex")
+        return
+    }
+    match open_hex() {
+        .Ok(name) => logf("launched open Hex via ${name}"),
+        .Err(e) => logf("open Hex failed: ${e}"),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { VoiceFfi, std.mem.Arena } {
+        let args: Vec<str> = std.os.args()
+        let parsed: ParsedCommand = match parse_args(args) {
+            .Ok(c) => c,
+            .Err(error) => {
+                std.sys.Stdio.eprintln("error: ${error}\n\n${USAGE}")
+                return 2u8
+            },
+        }
+        match parsed.kind {
+            .Help => {
+                std.sys.Stdio.write_out(USAGE) catch { std.sys.IoError { .. } => return 1u8 }
+                0u8
+            },
+            .Version => {
+                std.sys.Stdio.write_out("opencode-voice ${VERSION}\n") catch { std.sys.IoError { .. } => return 1u8 }
+                0u8
+            },
+            .ListDevices => {
+                match list_devices() {
+                    .Ok(names) => {
+                        if names.len() == 0u64 {
+                            std.sys.Stdio.write_out("(no audio input devices found)\n") catch { std.sys.IoError { .. } => return 1u8 }
+                        } else {
+                            for name in names.view_of() {
+                                std.sys.Stdio.write_out("${name}\n") catch { std.sys.IoError { .. } => return 1u8 }
+                            }
+                        }
+                        0u8
+                    },
+                    .Err(error) => {
+                        std.sys.Stdio.eprintln("error: ${error}")
+                        1u8
+                    },
+                }
+            },
+            .Run => {
+                match run(parsed.config) {
+                    .Ok(()) => 0u8,
+                    .Err(error) => {
+                        std.sys.Stdio.eprintln("error: ${error}")
+                        1u8
+                    },
+                }
+            },
+        }
+    }
+}
