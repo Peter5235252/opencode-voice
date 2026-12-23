@@ -114,9 +114,13 @@ pub fn parse_interrupted(output: str) -> bool {
     }
 }
 
-pub fn stop_active_sessions() -> Result<StopReport, str> needs { std.sys.Process } {
+pub fn active_sessions() -> Result<Vec<str>, str> needs { std.sys.Process } {
     let output: str = opencode_api(owned_args(["api", "GET", "/api/session/active"]))?
-    let session_ids: Vec<str> = parse_active_sessions(output)?
+    parse_active_sessions(output)
+}
+
+pub fn stop_active_sessions() -> Result<StopReport, str> needs { std.sys.Process } {
+    let session_ids: Vec<str> = active_sessions()?
     let report: StopReport = StopReport {
         active: session_ids.len(),
         interrupted: 0u64,

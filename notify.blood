@@ -9,7 +9,7 @@ pub struct ListeningNotice {
 }
 
 pub fn listening_body(remaining: i32) -> str {
-    "I'm listening... ${remaining}\nSay open, open mini, mini, open ChatGPT, open Claude,\ndictate, open Hex, continue/resume, stop, help, or never mind. No command cancels.".clone()
+    "I'm listening... ${remaining}\nSay open, open mini, mini, open ChatGPT, open Claude,\ndictate, open Hex, new session, status, continue/resume, stop, help,\nor never mind. No command cancels.".clone()
 }
 
 pub fn listening_args(remaining: i32, notification_id: str) -> Vec<str> {
@@ -97,4 +97,21 @@ pub fn ListeningNotice.tick(mut notice: ListeningNotice, now_ns: u64) needs { st
 pub fn ListeningNotice.cancel(mut notice: ListeningNotice) {
     notice.active = false
     notice.remaining = 0
+}
+
+/// Shows a short summary notification (used by the spoken "status" command).
+pub fn send_summary(title: str, body: str) needs { std.sys.Host } {
+    let cmd: std.sys.Command = std.sys.command("notify-send")
+    std.sys.arg(mut cmd, "--app-name=opencode-voice")
+    std.sys.arg(mut cmd, "--urgency=normal")
+    std.sys.arg(mut cmd, "--expire-time=4000")
+    std.sys.arg(mut cmd, title)
+    std.sys.arg(mut cmd, body)
+    std.sys.timeout(mut cmd, 2_000_000_000u64)
+    let run_res: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    let _ = run_res
 }

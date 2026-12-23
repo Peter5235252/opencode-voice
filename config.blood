@@ -1,7 +1,7 @@
 /// Command-line parsing and configuration.
 namespace opencode.voice
 
-pub const VERSION: str = "0.8.0"
+pub const VERSION: str = "0.9.0"
 
 pub const USAGE: str = r#"opencode-voice - launch or control OpenCode with your voice
 
@@ -17,13 +17,22 @@ VOICE COMMANDS:
     "Hey, OpenCode, stop"           Interrupt the active OpenCode response
     "Hey, OpenCode, dictate"        Toggle Hex voice dictation
     "Hey, OpenCode, open Hex"       Open Hex (starts it if needed)
+    "Hey, OpenCode, new session"    Start a new OpenCode session
+    "Hey, OpenCode, status"         Report active OpenCode sessions
     "Hey, OpenCode, help"           Show the voice command help in a new terminal
     "Hey, OpenCode, never mind"     Cancel the countdown and do nothing
 
 USAGE:
     opencode-voice [OPTIONS]
+    opencode-voice doctor [OPTIONS]
+    opencode-voice calibrate [--seconds N] [OPTIONS]
+    opencode-voice status
+    opencode-voice pause
+    opencode-voice resume
 
 OPTIONS:
+    --config <FILE>     Use this configuration file instead of the default
+    --no-config         Ignore configuration files
     --model-dir <DIR>   Directory containing the sherpa-onnx KWS model
     --device <NAME>     Input device name (case-insensitive substring)
     --terminal <NAME>   Terminal emulator to use (default: auto-detect)
@@ -32,12 +41,33 @@ OPTIONS:
     --cooldown <SECS>   Ignore repeated launches for this long (default: 4)
     --wav <FILE>        Test a WAV file instead of listening to the microphone
     --dry-run           Detect and log, but do not launch a terminal or browser or change Hex
+    --seconds <N>       Calibration duration in seconds (default: 3)
     --list-devices      List available audio input devices and exit
+    --doctor            Check model, microphone, terminal, OpenCode, Hex and notification setup
+    --calibrate         Measure room noise and suggest an --energy-gate value
+    --status            Show whether the listener is running, paused or stopped
+    --pause             Pause wake-word detection in the running listener
+    --resume            Resume wake-word detection in the running listener
     -h, --help          Print this help and exit
     -V, --version       Print the version and exit
 
+CONFIGURATION:
+    ~/.config/opencode-voice/config.toml (or $XDG_CONFIG_HOME/opencode-voice/config.toml)
+
+    Keys: model_dir, device, terminal, threshold, energy_gate, cooldown,
+          yield_to_hex, dry_run. Command-line flags override config file values.
+    `[[commands]]` sections add custom voice commands:
+        [[commands]]
+        phrase = "my notes"
+        command = "kitty -e nvim ~/notes.md"
+
 ENVIRONMENT:
     XDG_DATA_HOME       Used to find the default model directory
+    XDG_CONFIG_HOME     Used to find the default configuration file
+    OPENCODE_VOICE_CONFIG
+                        Alternative configuration file path
+    OPENCODE_VOICE_RUNTIME_DIR
+                        Directory for the pid/state control files
     OPENCODE_VOICE_TERMINAL
                         Preferred terminal emulator; same names as --terminal
 
@@ -55,6 +85,9 @@ pub struct Config {
     pub cooldown_ns: u64
     pub wav: str
     pub dry_run: bool
+    pub yield_to_hex: bool
+    pub calibrate_seconds: u64
+    pub config_path: str
 }
 
 @derive(Copy)
@@ -63,6 +96,11 @@ pub enum CommandKind {
     ListDevices
     Help
     Version
+    Pause
+    Resume
+    Status
+    Doctor
+    Calibrate
 }
 
 pub struct ParsedCommand {
@@ -73,6 +111,21 @@ pub struct ParsedCommand {
 pub const DEFAULT_THRESHOLD: f32 = 0.15
 pub const DEFAULT_ENERGY_GATE: f32 = 0.003
 pub const DEFAULT_COOLDOWN_NS: u64 = 4_000_000_000
+pub const DEFAULT_CALIBRATE_SECONDS: u64 = 3
+
+fn config_home() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) if !v.is_empty() => v,
+        _ => match std.sys.Env.var("HOME") {
+            .Some(home) if !home.is_empty() => std.path.join(home, ".config"),
+            _ => ".".clone(),
+        },
+    }
+}
+
+pub fn default_config_path() -> str needs { std.sys.Env } {
+    std.path.join(config_home(), "opencode-voice/config.toml")
+}
 
 pub fn default_model_dir() -> str needs { std.sys.Env } {
     let data_home: str = match std.sys.Env.var("XDG_DATA_HOME") {
@@ -102,6 +155,9 @@ pub fn default_config() -> Config needs { std.sys.Env } {
         cooldown_ns: DEFAULT_COOLDOWN_NS,
         wav: "",
         dry_run: false,
+        yield_to_hex: true,
+        calibrate_seconds: DEFAULT_CALIBRATE_SECONDS,
+        config_path: "",
     }
 }
 
@@ -146,12 +202,289 @@ fn parse_cooldown(value: str) -> Result<u64, str> {
     .Ok(ns.to_u64())
 }
 
-pub fn parse_args(args: Vec<str>) -> Result<ParsedCommand, str> needs { std.sys.Env } {
+fn parse_bool(value: str) -> Option<bool> {
+    if std.text.eq_ignore_ascii_case(value, "true") ||
+       std.text.eq_ignore_ascii_case(value, "yes") ||
+       value == "1" {
+        .Some(true)
+    } else if std.text.eq_ignore_ascii_case(value, "false") ||
+              std.text.eq_ignore_ascii_case(value, "no") ||
+              value == "0" {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses a TOML-style string value: quoted with basic escapes, or a bare word.
+pub fn parse_config_string(raw: str) -> Result<str, str> {
+    let text: str = raw.trim()
+    if text.is_empty() { return .Ok("".clone()) }
+    if text.starts_with("\"") {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let i: u64 = 1u64
+        let closed: bool = false
+        while i < text.len() {
+            let c: u8 = text.byte(i)
+            if c == '"' {
+                closed = true
+                i += 1u64
+                break
+            }
+            if c == '\\' && i + 1u64 < text.len() {
+                i += 1u64
+                let esc: u8 = text.byte(i)
+                match esc {
+                    'n' => out.push_byte('\n'),
+                    't' => out.push_byte('\t'),
+                    'r' => out.push_byte('\r'),
+                    '\\' => out.push_byte('\\'),
+                    '"' => out.push_byte('"'),
+                    _ => out.push_byte(esc),
+                }
+            } else {
+                out.push_byte(c)
+            }
+            i += 1u64
+        }
+        if !closed {
+            return .Err("unterminated string".clone())
+        }
+        let rest: str = text[i..text.len()].trim()
+        if !rest.is_empty() && !rest.starts_with("#") {
+            return .Err("unexpected text after closing quote")
+        }
+        try {
+            .Ok(out.to_str()?)
+        } catch {
+            std.Malformed { .. } => .Err("invalid UTF-8 in string"),
+        }
+    } else {
+        let end: u64 = text.len()
+        for i in 0..text.len() {
+            if text.byte(i) == '#' {
+                end = i
+                break
+            }
+        }
+        .Ok(text[0..end].trim())
+    }
+}
+
+fn config_error(line_no: u64, message: str) -> str {
+    "line ${line_no}: ${message}"
+}
+
+/// Applies the contents of an `opencode-voice` config file onto `cfg`.
+pub fn apply_config_text(mut cfg: Config, text: str) -> Result<(), str> {
+    let lines: Vec<str> = std.text.lines(text)
+    let line_no: u64 = 0u64
+    let in_commands: bool = false
+    for raw_line in lines.view_of() {
+        line_no += 1u64
+        let line: str = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line == "[[commands]]" {
+            in_commands = true
+            continue
+        }
+        if line.starts_with("[") {
+            return .Err(config_error(line_no, "only [[commands]] sections are supported"))
+        }
+        if in_commands { continue }
+        let eq: i64 = -1i64
+        for i in 0..line.len() {
+            if line.byte(i) == '=' {
+                eq = i.to_i64()
+                break
+            }
+        }
+        if eq < 0 {
+            return .Err(config_error(line_no, "expected key = value"))
+        }
+        let key: str = line[0..eq.to_u64()].trim()
+        let raw_value: str = line[(eq.to_u64() + 1u64)..line.len()].trim()
+        if key == "model_dir" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            if value.is_empty() {
+                return .Err(config_error(line_no, "model_dir cannot be empty"))
+            }
+            cfg.model_dir = value
+        } else if key == "device" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.device = if value.is_empty() { .None } else { .Some(value) }
+        } else if key == "terminal" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.terminal = if value.is_empty() || std.text.eq_ignore_ascii_case(value, "auto") {
+                .None
+            } else {
+                .Some(value)
+            }
+        } else if key == "threshold" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.threshold = match parse_threshold(value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+        } else if key == "energy_gate" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.energy_gate = match parse_energy_gate(value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+        } else if key == "cooldown" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.cooldown_ns = match parse_cooldown(value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+        } else if key == "yield_to_hex" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.yield_to_hex = match parse_bool(value) {
+                .Some(v) => v,
+                .None => return .Err(config_error(line_no, "yield_to_hex must be true or false")),
+            }
+        } else if key == "dry_run" {
+            let value: str = match parse_config_string(raw_value) {
+                .Ok(v) => v,
+                .Err(e) => return .Err(config_error(line_no, e)),
+            }
+            cfg.dry_run = match parse_bool(value) {
+                .Some(v) => v,
+                .None => return .Err(config_error(line_no, "dry_run must be true or false")),
+            }
+        } else {
+            return .Err(config_error(line_no, "unknown key '${key}'"))
+        }
+    }
+    .Ok(())
+}
+
+fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.File
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+fn load_config_file(path: str, mut cfg: Config, required: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if !required && !file_exists(path) { return .Ok(()) }
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read config file: ${path}"),
+        std.Malformed { .. } => return .Err("config file is not valid UTF-8: ${path}"),
+    }
+    match apply_config_text(mut cfg, text) {
+        .Ok(()) => {
+            cfg.config_path = path.clone()
+            .Ok(())
+        },
+        .Err(e) => .Err("${path}: ${e}"),
+    }
+}
+
+fn subcommand_kind(value: str) -> Option<CommandKind> {
+    if value == "pause" || value == "--pause" { .Some(.Pause) }
+    else if value == "resume" || value == "--resume" { .Some(.Resume) }
+    else if value == "status" || value == "--status" { .Some(.Status) }
+    else if value == "doctor" || value == "--doctor" { .Some(.Doctor) }
+    else if value == "calibrate" || value == "--calibrate" { .Some(.Calibrate) }
+    else { .None }
+}
+
+fn is_control_command(kind: CommandKind) -> bool {
+    match kind {
+        .Pause => true,
+        .Resume => true,
+        .Status => true,
+        _ => false,
+    }
+}
+
+pub fn parse_args(args: Vec<str>) -> Result<ParsedCommand, str> needs { std.sys.Env, std.sys.Fs } {
     let cfg: Config = default_config()
-    let i: u64 = 0
+
+    let kind: CommandKind = .Run
+    let i: u64 = 0u64
+    if args.len() > 0u64 {
+        match subcommand_kind(args[0]) {
+            .Some(found) => {
+                kind = found
+                i = 1u64
+            },
+            .None => {},
+        }
+    }
+
+    // Configuration flags are scanned first so file values load before CLI overrides.
+    let no_config: bool = false
+    let config_explicit: bool = false
+    let config_arg: str = ""
+    let scan: u64 = 0u64
+    while scan < args.len() {
+        let arg: str = args[scan]
+        if arg == "--no-config" {
+            no_config = true
+            scan += 1u64
+        } else if arg == "--config" {
+            if scan + 1u64 >= args.len() {
+                return .Err("--config requires a value")
+            }
+            config_explicit = true
+            config_arg = args[scan + 1u64].clone()
+            scan += 2u64
+        } else {
+            scan += 1u64
+        }
+    }
+    if !no_config && !is_control_command(kind) {
+        if config_explicit {
+            load_config_file(config_arg, mut cfg, true)?
+        } else {
+            match std.sys.Env.var("OPENCODE_VOICE_CONFIG") {
+                .Some(path) if !path.is_empty() => load_config_file(path, mut cfg, true)?,
+                _ => {
+                    let default_path: str = default_config_path()
+                    load_config_file(default_path, mut cfg, false)?
+                },
+            }
+        }
+    }
+
     while i < args.len() {
         let flag: str = args[i]
-        if flag == "-h" || flag == "--help" {
+        if flag == "--no-config" {
+            i += 1u64
+        } else if flag == "--config" {
+            if i + 1u64 >= args.len() {
+                return .Err("--config requires a value")
+            }
+            i += 2u64
+        } else if flag == "-h" || flag == "--help" {
             return .Ok(ParsedCommand { kind: .Help, config: cfg })
         } else if flag == "-V" || flag == "--version" {
             return .Ok(ParsedCommand { kind: .Version, config: cfg })
@@ -159,66 +492,84 @@ pub fn parse_args(args: Vec<str>) -> Result<ParsedCommand, str> needs { std.sys.
             return .Ok(ParsedCommand { kind: .ListDevices, config: cfg })
         } else if flag == "--dry-run" {
             cfg.dry_run = true
-            i += 1
+            i += 1u64
         } else if flag == "--model-dir" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--model-dir requires a value")
             }
-            cfg.model_dir = args[i + 1].clone()
-            i += 2
+            cfg.model_dir = args[i + 1u64].clone()
+            i += 2u64
         } else if flag == "--device" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--device requires a value")
             }
-            cfg.device = .Some(args[i + 1].clone())
-            i += 2
+            cfg.device = .Some(args[i + 1u64].clone())
+            i += 2u64
         } else if flag == "--terminal" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--terminal requires a value")
             }
-            let value: str = args[i + 1]
+            let value: str = args[i + 1u64]
             if std.text.eq_ignore_ascii_case(value, "auto") {
                 cfg.terminal = .None
             } else {
                 cfg.terminal = .Some(value.clone())
             }
-            i += 2
+            i += 2u64
         } else if flag == "--threshold" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--threshold requires a value")
             }
-            cfg.threshold = match parse_threshold(args[i + 1]) {
+            cfg.threshold = match parse_threshold(args[i + 1u64]) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }
-            i += 2
+            i += 2u64
         } else if flag == "--energy-gate" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--energy-gate requires a value")
             }
-            cfg.energy_gate = match parse_energy_gate(args[i + 1]) {
+            cfg.energy_gate = match parse_energy_gate(args[i + 1u64]) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }
-            i += 2
+            i += 2u64
         } else if flag == "--cooldown" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--cooldown requires a value")
             }
-            cfg.cooldown_ns = match parse_cooldown(args[i + 1]) {
+            cfg.cooldown_ns = match parse_cooldown(args[i + 1u64]) {
                 .Ok(v) => v,
                 .Err(e) => return .Err(e),
             }
-            i += 2
+            i += 2u64
         } else if flag == "--wav" {
-            if i + 1 >= args.len() {
+            if i + 1u64 >= args.len() {
                 return .Err("--wav requires a value")
             }
-            cfg.wav = args[i + 1].clone()
-            i += 2
+            cfg.wav = args[i + 1u64].clone()
+            i += 2u64
+        } else if flag == "--seconds" {
+            if i + 1u64 >= args.len() {
+                return .Err("--seconds requires a value")
+            }
+            let value: u64 = try {
+                std.num.parse_u64(args[i + 1u64])?
+            } catch {
+                std.Malformed { .. } => return .Err("invalid seconds: ${args[i + 1u64]}"),
+                std.Overflow { .. } => return .Err("invalid seconds: ${args[i + 1u64]}"),
+            }
+            if value < 1u64 || value > 30u64 {
+                return .Err("--seconds must be between 1 and 30")
+            }
+            cfg.calibrate_seconds = value
+            i += 2u64
+        } else if subcommand_kind(flag) is .Some(found) {
+            if kind is .Run { kind = found }
+            i += 1u64
         } else {
             return .Err("unknown argument: ${flag}")
         }
     }
-    .Ok(ParsedCommand { kind: .Run, config: cfg })
+    .Ok(ParsedCommand { kind, config: cfg })
 }

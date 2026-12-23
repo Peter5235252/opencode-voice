@@ -1,0 +1,142 @@
+.TH OPENCODE-VOICE 1 "2026-12-23" "opencode-voice 0.9.0" "User Commands"
+.SH NAME
+opencode-voice \- offline wake-word launcher for OpenCode and Hex
+.SH SYNOPSIS
+.B opencode-voice
+[\fIOPTIONS\fR]
+.br
+.B opencode-voice
+.I doctor\fR [\fIOPTIONS\fR]
+.br
+.B opencode-voice
+.I calibrate\fR [\fB\-\-seconds\fR \fIN\fR] [\fIOPTIONS\fR]
+.br
+.B opencode-voice
+.I status\fR | \fIpause\fR | \fIresume\fR
+.SH DESCRIPTION
+.B opencode-voice
+listens on the local microphone for the wake phrase "Hey, OpenCode" and then
+listens for five seconds for a spoken command. Audio is processed entirely
+offline by a sherpa-onnx keyword spotter; only the local OpenCode and Hex CLIs
+are used when a command runs.
+.PP
+Spoken commands include: open, open mini, mini, open ChatGPT, open Claude,
+continue/resume, stop, dictate, open Hex, new session, status, help, and never
+mind.
+.SH OPTIONS
+.TP
+.B \-\-config \fIFILE\fR
+Use \fIFILE\fR instead of the default configuration file.
+.TP
+.B \-\-no-config
+Ignore configuration files.
+.TP
+.B \-\-model-dir \fIDIR\fR
+Directory containing the sherpa-onnx KWS model.
+.TP
+.B \-\-device \fINAME\fR
+Input device name (case-insensitive substring).
+.TP
+.B \-\-terminal \fINAME\fR
+Terminal emulator to use, or \fBauto\fR to clear a pin.
+.TP
+.B \-\-threshold \fI0-1\fR
+Keyword confidence threshold (default 0.15).
+.TP
+.B \-\-energy-gate \fIRMS\fR
+Skip wake decoding below this RMS (0 disables, default 0.003).
+.TP
+.B \-\-cooldown \fISECS\fR
+Ignore repeated launches for this long (default 4).
+.TP
+.B \-\-wav \fIFILE\fR
+Test a WAV file instead of listening to the microphone.
+.TP
+.B \-\-dry-run
+Detect and log, but do not launch programs or change Hex.
+.TP
+.B \-\-seconds \fIN\fR
+Calibration duration in seconds (1\-30, default 3).
+.TP
+.B \-\-list-devices
+List audio input devices and exit.
+.TP
+.B \-\-doctor
+Check model, microphone, terminal, OpenCode, Hex, notification and listener
+setup.
+.TP
+.B \-\-calibrate
+Measure room noise and suggest an energy gate.
+.TP
+.B \-\-status, \-\-pause, \-\-resume
+Query or control the running listener.
+.TP
+.B \-h, \-\-help
+Print help and exit.
+.TP
+.B \-V, \-\-version
+Print the version and exit.
+.SH CONFIGURATION
+The default configuration file is
+.IR ~/.config/opencode-voice/config.toml
+(or
+.IR $XDG_CONFIG_HOME/opencode-voice/config.toml ).
+Supported keys are \fBmodel_dir\fR, \fBdevice\fR, \fBterminal\fR,
+\fBthreshold\fR, \fBenergy_gate\fR, \fBcooldown\fR, \fByield_to_hex\fR and
+\fBdry_run\fR. Command-line flags override configuration values.
+.PP
+Custom voice commands use a
+.B [[commands]]
+section:
+.PP
+.EX
+[[commands]]
+phrase = "my notes"
+command = "kitty -e nvim ~/notes.md"
+.EE
+.PP
+The phrase is tokenized at startup with the keyword model's vocabulary.
+.SH ENVIRONMENT
+.TP
+.B OPENCODE_VOICE_CONFIG
+Alternative configuration file path.
+.TP
+.B OPENCODE_VOICE_RUNTIME_DIR
+Directory for the pid/state control files.
+.TP
+.B OPENCODE_VOICE_TERMINAL
+Preferred terminal emulator.
+.TP
+.B XDG_DATA_HOME
+Used to find the default model directory.
+.TP
+.B XDG_CONFIG_HOME
+Used to find the default configuration file.
+.SH FILES
+.TP
+.I ~/.config/opencode-voice/config.toml
+User configuration and custom commands.
+.TP
+.I ~/.local/bin/opencode-voice
+Installed binary.
+.TP
+.I ~/.local/bin/opencode-voice-help
+Voice command help shown by the "help" command.
+.TP
+.I ~/.local/share/opencode-voice/models/
+Offline keyword-spotting model.
+.TP
+.I ~/.config/systemd/user/opencode-voice.service
+Autostart user service.
+.SH EXIT STATUS
+0 on success (including a healthy
+.B doctor
+run or a running
+.B status
+listener); 1 on runtime failure or a stopped listener; 2 on invalid arguments
+or configuration.
+.SH SEE ALSO
+.BR systemctl (1),
+.BR journalctl (1)
+.SH AUTHOR
+Cseman Peter

@@ -1,0 +1,256 @@
+/// Custom voice commands from `[[commands]]` config sections.
+///
+/// A custom phrase is tokenized at startup with the keyword model's own
+/// `tokens.txt` vocabulary (greedy longest piece match), then added to the
+/// command keyword stream. The command string runs through `/bin/sh -c` as a
+/// detached child only when its phrase is recognized, so the config file is
+/// trusted user input and speech can never inject arguments.
+namespace opencode.voice
+
+pub struct CustomCommand {
+    pub phrase: str
+    pub command: str
+    pub keywords: str
+    pub normalized: str
+}
+
+pub const CUSTOM_THRESHOLD: str = "0.10"
+
+fn read_tokens(tokens_path: str) -> Result<Vec<str>, str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(tokens_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read ${tokens_path} for custom command tokenization"),
+        std.Malformed { .. } => return .Err("invalid UTF-8 in ${tokens_path}"),
+    }
+    let pieces: Vec<str> = Vec.with_capacity(512u64)
+    for line in std.text.lines(text).view_of() {
+        let fields: Vec<str> = std.text.split_whitespace(line)
+        if fields.len() > 0u64 {
+            pieces.push(fields[0].clone())
+        }
+    }
+    if pieces.len() == 0u64 {
+        return .Err("empty token vocabulary: ${tokens_path}")
+    }
+    .Ok(pieces)
+}
+
+fn starts_with_at(text: str, pos: u64, piece: str) -> bool {
+    if pos > text.len() || piece.len() > text.len() - pos { return false }
+    for j in 0..piece.len() {
+        if text.byte(pos + j) != piece.byte(j) { return false }
+    }
+    true
+}
+
+fn ascii_upper(value: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0..value.len() {
+        let c: u8 = value.byte(i)
+        if c >= 'a' && c <= 'z' {
+            out.push_byte(c - 32u8)
+        } else if (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '\'' {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+fn tokenize_word(word: str, vocab: [str]) -> Result<Vec<str>, str> {
+    let upper: str = ascii_upper(word)
+    if upper.is_empty() { return .Ok(Vec.new<str>()) }
+    let padded: str = "▁${upper}"
+    let out: Vec<str> = Vec.with_capacity(padded.len())
+    let pos: u64 = 0u64
+    while pos < padded.len() {
+        let best: str = ""
+        let best_len: u64 = 0u64
+        for piece in vocab {
+            let plen: u64 = piece.len()
+            if plen > best_len && starts_with_at(padded, pos, piece) {
+                best = piece.clone()
+                best_len = plen
+            }
+        }
+        if best_len == 0u64 {
+            return .Err("cannot tokenize custom phrase word \"${word}\" with the model vocabulary")
+        }
+        out.push(best)
+        pos += best_len
+    }
+    .Ok(out)
+}
+
+/// Splits a phrase into the model's keyword token syntax, e.g. `▁O PE N ▁NO TES`.
+pub fn phrase_keywords(phrase: str, vocab: [str]) -> Result<str, str> {
+    let out: str = ""
+    let words: Vec<str> = std.text.split_whitespace(phrase)
+    if words.len() == 0u64 {
+        return .Err("custom command phrase cannot be empty")
+    }
+    for word in words.view_of() {
+        let pieces: Vec<str> = tokenize_word(word, vocab)?
+        for piece in pieces.view_of() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(piece)
+        }
+    }
+    if out.is_empty() {
+        return .Err("custom command phrase has no letters: ${phrase}")
+    }
+    .Ok(out)
+}
+
+fn push_pending(mut commands: Vec<CustomCommand>, phrase: str, command: str, line_no: u64) -> Result<(), str> {
+    if phrase.is_empty() {
+        return .Err("config line ${line_no}: [[commands]] entry is missing phrase")
+    }
+    if command.is_empty() {
+        return .Err("config line ${line_no}: [[commands]] entry \"${phrase}\" is missing command")
+    }
+    let normalized: str = normalize_keyword(phrase)
+    if normalized.is_empty() {
+        return .Err("config line ${line_no}: custom phrase has no letters: ${phrase}")
+    }
+    if classify_command(normalized) is .Some(_) {
+        return .Err("config line ${line_no}: custom phrase \"${phrase}\" conflicts with a built-in command")
+    }
+    let words: Vec<str> = std.text.split_whitespace(phrase)
+    if words.len() > 0u64 {
+        let first: str = normalize_keyword(words[0])
+        let reserved: bool = first == "open" || first == "mini" || first == "chatgpt" ||
+            first == "claude" || first == "continue" || first == "resume" ||
+            first == "stop" || first == "help" || first == "status" ||
+            first == "dictate" || first == "hex"
+        if reserved {
+            return .Err("config line ${line_no}: custom phrase \"${phrase}\" starts with built-in command word \"${words[0]}\"; use a phrase that does not begin with a built-in trigger")
+        }
+    }
+    for existing in commands.view_of() {
+        if existing.normalized == normalized {
+            return .Err("config line ${line_no}: custom phrase \"${phrase}\" is already defined")
+        }
+    }
+    commands.push(CustomCommand {
+        phrase: phrase.clone(),
+        command: command.clone(),
+        keywords: "",
+        normalized,
+    })
+    .Ok(())
+}
+
+/// Loads and tokenizes `[[commands]]` entries from a config file.
+pub fn load_custom_commands(config_path: str, model_dir: str) -> Result<Vec<CustomCommand>, str> needs { std.sys.Fs } {
+    let commands: Vec<CustomCommand> = Vec.with_capacity(4u64)
+    if config_path.is_empty() { return .Ok(commands) }
+    let text: str = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("could not read config file: ${config_path}"),
+        std.Malformed { .. } => return .Err("config file is not valid UTF-8: ${config_path}"),
+    }
+    let in_commands: bool = false
+    let in_entry: bool = false
+    let phrase: str = ""
+    let command: str = ""
+    let line_no: u64 = 0u64
+    for raw_line in std.text.lines(text).view_of() {
+        line_no += 1u64
+        let line: str = raw_line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        if line == "[[commands]]" {
+            if in_entry {
+                push_pending(mut commands, phrase, command, line_no)?
+                in_entry = false
+                phrase = ""
+                command = ""
+            }
+            in_commands = true
+            in_entry = true
+            continue
+        }
+        if line.starts_with("[[") {
+            if in_entry {
+                push_pending(mut commands, phrase, command, line_no)?
+                in_entry = false
+                phrase = ""
+                command = ""
+            }
+            in_commands = false
+            continue
+        }
+        if !in_commands { continue }
+        if line.starts_with("[") {
+            if in_entry {
+                push_pending(mut commands, phrase, command, line_no)?
+                in_entry = false
+                phrase = ""
+                command = ""
+            }
+            in_commands = false
+            continue
+        }
+        let eq: i64 = -1i64
+        for i in 0..line.len() {
+            if line.byte(i) == '=' {
+                eq = i.to_i64()
+                break
+            }
+        }
+        if eq < 0 {
+            return .Err("${config_path}: line ${line_no}: expected key = value in [[commands]]")
+        }
+        let key: str = line[0..eq.to_u64()].trim()
+        let raw_value: str = line[(eq.to_u64() + 1u64)..line.len()].trim()
+        let value: str = match parse_config_string(raw_value) {
+            .Ok(v) => v,
+            .Err(e) => return .Err("${config_path}: line ${line_no}: ${e}"),
+        }
+        if key == "phrase" {
+            phrase = value
+        } else if key == "command" {
+            command = value
+        } else {
+            return .Err("${config_path}: line ${line_no}: unknown custom command key '${key}' (expected phrase or command)")
+        }
+    }
+    if in_entry {
+        push_pending(mut commands, phrase, command, line_no)?
+    }
+    if commands.len() == 0u64 {
+        return .Ok(commands)
+    }
+
+    let tokens_path: str = model_file(model_dir, TOKENS_FILE)?
+    let vocab: Vec<str> = read_tokens(tokens_path)?
+    let i: u64 = 0u64
+    while i < commands.len() {
+        let phrase_text: str = commands[i].phrase.clone()
+        let tokens: str = phrase_keywords(phrase_text, vocab.view_of())?
+        commands[i].keywords = "${tokens} #${CUSTOM_THRESHOLD}\n"
+        i += 1u64
+    }
+    .Ok(commands)
+}
+
+pub fn custom_keyword_lines(commands: [CustomCommand]) -> str {
+    let out: str = ""
+    for cmd in commands {
+        out.push(cmd.keywords)
+    }
+    out
+}
+
+pub fn find_custom_command(commands: [CustomCommand], keyword: str) -> Option<u64> {
+    let normalized: str = normalize_keyword(keyword)
+    let i: u64 = 0u64
+    while i < commands.len() {
+        if commands[i].normalized == normalized {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}

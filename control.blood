@@ -1,0 +1,188 @@
+/// Local control channel for the running listener (status / pause / resume).
+///
+/// Control is deliberately file-based: the service polls a tiny state file every
+/// 200 ms and clients only need the filesystem, so the protocol has no socket
+/// permissions, D-Bus session or library dependencies.
+namespace opencode.voice
+
+@derive(std.Eq, Copy)
+pub enum ControlMode {
+    Running
+    Paused
+}
+
+@derive(std.Eq, Copy)
+pub enum DaemonState {
+    NotRunning
+    Running { pid: u64 }
+    Paused { pid: u64 }
+}
+
+/// Runtime control directory, overridable with `OPENCODE_VOICE_RUNTIME_DIR` (tests).
+pub fn runtime_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("OPENCODE_VOICE_RUNTIME_DIR") is .Some(value) {
+        if !value.is_empty() { return value }
+    }
+    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(value) {
+        if !value.is_empty() { return std.path.join(value, "opencode-voice") }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        if !home.is_empty() {
+            return std.path.join(home, ".local/state/opencode-voice")
+        }
+    }
+    "opencode-voice-runtime".clone()
+}
+
+pub fn state_path(dir: str) -> str {
+    std.path.join(dir, "state")
+}
+
+pub fn pid_path(dir: str) -> str {
+    std.path.join(dir, "pid")
+}
+
+fn ensure_dir(path: str) needs { std.sys.Fs } {
+    if path.is_empty() || path == "/" { return }
+    let exists: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(path)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists { return }
+    let parent: str = try { std.path.parent(path)? } catch { std.NotFound { .. } => "" }
+    if !parent.is_empty() && parent != path && parent != "/" {
+        ensure_dir(parent)
+    }
+    try {
+        let _ = std.sys.Fs.create_dir(path)?
+    } catch {
+        std.sys.IoError { .. } => (),
+    }
+}
+
+fn read_optional(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(text)
+}
+
+pub fn parse_mode(text: str) -> ControlMode {
+    if text.trim() == "paused" { .Paused } else { .Running }
+}
+
+pub fn parse_pid(text: str) -> Option<u64> {
+    let trimmed: str = text.trim()
+    if trimmed.is_empty() { return .None }
+    let value: u64 = try {
+        std.num.parse_u64(trimmed)?
+    } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    if value == 0u64 { return .None }
+    .Some(value)
+}
+
+pub fn write_state_in(dir: str, mode: ControlMode) -> Result<(), str> needs { std.sys.Fs } {
+    ensure_dir(dir)
+    let text: str = match mode {
+        .Running => "running\n",
+        .Paused => "paused\n",
+    }
+    try {
+        std.sys.write_text(state_path(dir), text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("could not write control state in ${dir}"),
+    }
+}
+
+pub fn read_state_in(dir: str) -> ControlMode needs { std.sys.Fs } {
+    match read_optional(state_path(dir)) {
+        .Some(text) => parse_mode(text),
+        .None => .Running,
+    }
+}
+
+pub fn write_pid_in(dir: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    ensure_dir(dir)
+    let pid: u32 = std.sys.Process.pid()
+    let text: str = "${pid}\n"
+    try {
+        std.sys.write_text(pid_path(dir), text)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { .. } => .Err("could not write pid file in ${dir}"),
+    }
+}
+
+pub fn read_pid_in(dir: str) -> Option<u64> needs { std.sys.Fs } {
+    match read_optional(pid_path(dir)) {
+        .Some(text) => parse_pid(text),
+        .None => .None,
+    }
+}
+
+pub fn pid_alive(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0u64 { return false }
+    try {
+        std.sys.Process.kill(pid, 0)?
+        true
+    } catch {
+        std.os.Errno { code } => code == std.os.EPERM,
+    }
+}
+
+pub fn daemon_state_in(dir: str) -> DaemonState needs { std.sys.Fs, std.sys.Process } {
+    let pid: u64 = match read_pid_in(dir) {
+        .Some(p) => p,
+        .None => return .NotRunning,
+    }
+    if !pid_alive(pid) { return .NotRunning }
+    match read_state_in(dir) {
+        .Paused => .Paused { pid },
+        .Running => .Running { pid },
+    }
+}
+
+pub fn daemon_state() -> DaemonState needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    daemon_state_in(runtime_dir())
+}
+
+pub fn status_line(state: DaemonState) -> str {
+    match state {
+        .NotRunning => "opencode-voice is not running".clone(),
+        .Running { pid } => "opencode-voice is running (pid ${pid})".clone(),
+        .Paused { pid } => "opencode-voice is paused (pid ${pid})".clone(),
+    }
+}
+
+pub fn pause_daemon() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir: str = runtime_dir()
+    match daemon_state_in(dir) {
+        .NotRunning => .Err("opencode-voice is not running".clone()),
+        .Paused { pid } => .Ok("opencode-voice is already paused (pid ${pid})".clone()),
+        .Running { pid } => {
+            write_state_in(dir, .Paused)?
+            .Ok("paused opencode-voice (pid ${pid})".clone())
+        },
+    }
+}
+
+pub fn resume_daemon() -> Result<str, str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir: str = runtime_dir()
+    match daemon_state_in(dir) {
+        .NotRunning => .Err("opencode-voice is not running".clone()),
+        .Running { pid } => .Ok("opencode-voice is already running (pid ${pid})".clone()),
+        .Paused { pid } => {
+            write_state_in(dir, .Running)?
+            .Ok("resumed opencode-voice (pid ${pid})".clone())
+        },
+    }
+}

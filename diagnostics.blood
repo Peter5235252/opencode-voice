@@ -1,0 +1,193 @@
+/// Local diagnostics: `doctor` setup checks and `calibrate` energy-gate measurement.
+namespace opencode.voice
+
+fn out_line(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") catch { std.sys.IoError { .. } => () }
+}
+
+fn ok_line(name: str, detail: str) needs { std.sys.Stdio } {
+    out_line("ok    ${name}: ${detail}")
+}
+
+fn fail_line(name: str, detail: str) needs { std.sys.Stdio } {
+    out_line("FAIL  ${name}: ${detail}")
+}
+
+fn warn_line(name: str, detail: str) needs { std.sys.Stdio } {
+    out_line("warn  ${name}: ${detail}")
+}
+
+fn info_line(name: str, detail: str) needs { std.sys.Stdio } {
+    out_line("info  ${name}: ${detail}")
+}
+
+/// Runs local setup checks. Returns 0 when every required check passes, 1 otherwise.
+pub fn run_doctor(cfg: Config) -> u8 needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    let failures: u64 = 0u64
+
+    if cfg.config_path.is_empty() {
+        info_line("config", "no config file (defaults + CLI flags)")
+    } else {
+        ok_line("config", cfg.config_path)
+    }
+
+    let model_dir_exists: bool = try {
+        let st: std.sys.Stat = std.sys.Fs.stat(cfg.model_dir)?
+        st.kind is std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !model_dir_exists {
+        fail_line("model", "directory not found: ${cfg.model_dir}")
+        failures += 1u64
+    } else {
+        let model_files: [str; 4] = [ENCODER_FILE, DECODER_FILE, JOINER_FILE, TOKENS_FILE]
+        let model_ok: bool = true
+        let missing: str = ""
+        for name in model_files {
+            match model_file(cfg.model_dir, name) {
+                .Ok(_) => {},
+                .Err(_) => {
+                    model_ok = false
+                    if missing.is_empty() { missing = name.clone() }
+                },
+            }
+        }
+        if model_ok {
+            ok_line("model", cfg.model_dir)
+        } else {
+            fail_line("model", "missing ${missing} in ${cfg.model_dir}; run install.sh")
+            failures += 1u64
+        }
+    }
+
+    match list_devices() {
+        .Ok(names) => {
+            if names.len() == 0u64 {
+                fail_line("audio", "no audio input devices found")
+                failures += 1u64
+            } else {
+                match open_capture(cfg.device) {
+                    .Ok(capture) => {
+                        let name: str = capture.device_name.clone()
+                        let rate: u32 = capture.sample_rate
+                        capture.close()
+                        ok_line("audio", "${name} (${rate} Hz, ${names.len()} input device(s))")
+                    },
+                    .Err(e) => {
+                        fail_line("audio", e)
+                        failures += 1u64
+                    },
+                }
+            }
+        },
+        .Err(e) => {
+            fail_line("audio", e)
+            failures += 1u64
+        },
+    }
+
+    match detect_terminal(cfg.terminal) {
+        .Ok(term) => ok_line("terminal", "${term.name()} (${term.program})"),
+        .Err(e) => {
+            fail_line("terminal", e)
+            failures += 1u64
+        },
+    }
+
+    match std.sys.which("opencode", std.sys.WhichMode.AllowScripts) {
+        .Some(path) => ok_line("opencode", path),
+        .None => {
+            fail_line("opencode", "not found in PATH")
+            failures += 1u64
+        },
+    }
+
+    match std.sys.which("notify-send", std.sys.WhichMode.AllowScripts) {
+        .Some(path) => ok_line("notify", path),
+        .None => warn_line("notify", "notify-send not found; voice commands still work without the countdown"),
+    }
+
+    match std.sys.which("firefox", std.sys.WhichMode.AllowScripts) {
+        .Some(path) => ok_line("firefox", path),
+        .None => warn_line("firefox", "not found; open ChatGPT / Claude commands are unavailable"),
+    }
+
+    match std.sys.which("hex", std.sys.WhichMode.AllowScripts) {
+        .Some(path) => ok_line("hex", path),
+        .None => info_line("hex", "not found (optional; dictate / open Hex commands are unavailable)"),
+    }
+
+    let dstate: DaemonState = daemon_state()
+    match dstate {
+        .NotRunning => info_line("listener", status_line(dstate)),
+        _ => ok_line("listener", status_line(dstate)),
+    }
+
+    if failures > 0u64 {
+        out_line("doctor: ${failures} required check(s) failed")
+        1u8
+    } else {
+        out_line("doctor: all required checks passed")
+        0u8
+    }
+}
+
+/// Clamps and rounds a suggested energy gate from the measured noise RMS.
+pub fn suggest_energy_gate(average_rms: f32) -> f32 {
+    let gate: f32 = average_rms * 2.5f32
+    if gate < 0.001f32 { gate = 0.001f32 }
+    if gate > 0.05f32 { gate = 0.05f32 }
+    let rounded: f32 = (gate * 1000.0f32 + 0.5f32).to_u32().to_f32() / 1000.0f32
+    rounded
+}
+
+/// Records a few seconds from the microphone and suggests an energy gate for quiet rooms.
+pub fn run_calibrate(cfg: Config) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    let seconds: u64 = if cfg.calibrate_seconds < 1u64 { DEFAULT_CALIBRATE_SECONDS } else { cfg.calibrate_seconds }
+    let capture: Capture = open_capture(cfg.device)?
+    out_line("calibrating ${seconds}s on \"${capture.device_name}\" — stay quiet...")
+    let buffer: [f32] = std.slice.new<f32>(AUDIO_CHUNK, 0.0)
+    let end_ns: u64 = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    let values: Vec<f32> = Vec.with_capacity(seconds * 20u64)
+    let total_samples: u64 = 0u64
+    while std.sys.Clock.now() < end_ns {
+        let count: u64 = capture.read(mut buffer)
+        if count > 0u64 {
+            let chunk: [f32] = buffer[0..count]
+            values.push(audio_rms(chunk))
+            total_samples += count
+        } else {
+            std.time.sleep(std.time.millis(10))
+        }
+    }
+    let sample_rate: u32 = capture.sample_rate
+    capture.close()
+    if values.len() == 0u64 || total_samples == 0u64 {
+        return .Err("no audio samples were captured; check the microphone")
+    }
+
+    let sum: f32 = 0.0f32
+    let peak: f32 = 0.0f32
+    for value in values.view_of() {
+        sum += value
+        if value > peak { peak = value }
+    }
+    let average: f32 = sum / values.len().to_f32()
+    let gate: f32 = suggest_energy_gate(average)
+    let duration: f32 = total_samples.to_f32() / sample_rate.to_f32()
+    let duration_text: str = std.text.fmt_f64_fixed(duration.to_f64(), 1)
+    let average_text: str = std.text.fmt_f64_fixed(average.to_f64(), 4)
+    let peak_text: str = std.text.fmt_f64_fixed(peak.to_f64(), 4)
+    let gate_text: str = std.text.fmt_f64_fixed(gate.to_f64(), 3)
+    out_line("captured ${duration_text}s (${values.len()} chunks)")
+    out_line("average noise RMS: ${average_text}")
+    out_line("peak RMS:          ${peak_text}")
+    out_line("suggested energy gate: ${gate_text}")
+    out_line("Use --energy-gate ${gate_text} or add to config.toml:")
+    out_line("energy_gate = ${gate_text}")
+    if peak > 0.05f32 {
+        out_line("note: the room was loud; rerun calibration in a quieter moment for a better gate")
+    }
+    .Ok(())
+}

@@ -1,0 +1,40 @@
+namespace opencode.voice
+
+test "parses control modes and pids" {
+    assert parse_mode("paused\n") is .Paused
+    assert parse_mode("running\n") is .Running
+    assert parse_mode("anything else") is .Running
+    assert parse_pid(" 12345\n") is .Some(12345u64)
+    assert parse_pid("") is .None
+    assert parse_pid("abc") is .None
+    assert parse_pid("0") is .None
+}
+
+test "formats daemon status lines" {
+    assert status_line(.NotRunning) == "opencode-voice is not running"
+    assert status_line(.Running { pid: 42u64 }) == "opencode-voice is running (pid 42)"
+    assert status_line(.Paused { pid: 7u64 }) == "opencode-voice is paused (pid 7)"
+}
+
+test "control files track running and paused state" {
+    provide { std.sys.Host } {
+        let dir: str = "/tmp/opencode/ov-control-test-${std.sys.Process.pid()}"
+        try { std.sys.Fs.create_dir("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        match write_pid_in(dir) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        match write_state_in(dir, .Running) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert daemon_state_in(dir) is .Running { pid: _ }
+        match write_state_in(dir, .Paused) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert daemon_state_in(dir) is .Paused { pid: _ }
+        assert daemon_state_in("/tmp/opencode/ov-missing-control-${std.sys.Process.pid()}") is .NotRunning
+        try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => () }
+    }
+}
