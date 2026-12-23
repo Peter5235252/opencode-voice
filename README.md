@@ -1,3 +1,6 @@
+> **Archived — development has halted.**  
+> opencode-voice is no longer maintained. Development continues in **Kestrel**, a general-purpose Linux-first, local-first voice layer: https://github.com/Peter5235252/kestrel
+
 # opencode-voice
 
 A tiny, fully offline wake-word launcher for Linux — now written in
