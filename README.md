@@ -26,6 +26,8 @@ Voice commands:
 | “Hey, OpenCode, stop” | Interrupt the active OpenCode response immediately |
 | “Hey, OpenCode, dictate” | Toggle Hex voice dictation (starts Hex first if it isn't running) |
 | “Hey, OpenCode, open Hex” | Start Hex if needed and show its window |
+| “Hey, OpenCode, new session” | Open a new OpenCode session |
+| “Hey, OpenCode, status” | Report how many OpenCode sessions are currently active |
 | “Hey, OpenCode, help” | Open a new terminal window with the voice command help |
 | “Hey, OpenCode, never mind” | Cancel the countdown and do nothing |
 
@@ -46,6 +48,8 @@ Built for a low-power ThinkPad T480:
   fraction of one CPU core.
 - **Simple** — one Blood binary + user systemd service. No Electron, no Python,
   no background daemon framework, no Go toolchain.
+- **Controllable** — pause/resume/query the listener, run setup checks, calibrate
+  your room noise, and add custom voice commands from a small config file.
 
 ## Blood port
 
@@ -57,13 +61,16 @@ this repository. C is used only at the native boundary:
 | `main.blood`, `config.blood`, `gate.blood`, `detector.blood` | CLI/config, wake gate, keyword classification, listener loop |
 | `launcher.blood`, `notify.blood`, `opencode.blood` | terminal/browser launching, countdown notification, OpenCode API |
 | `hex.blood`, `help.blood`, `wav.blood` | Hex CLI integration, embedded help, offline WAV test mode |
+| `control.blood`, `diagnostics.blood`, `custom.blood` | pause/status control files, doctor/calibrate, custom `[[commands]]` |
 | `ffi.blood`, `native/audio.c` | miniaudio capture shim polled non-blockingly by Blood |
 | `native/sherpa_shim.c` | minimal C ABI shim over the sherpa-onnx keyword spotter |
 | `native/process.c` | opportunistic reaping of detached terminal/browser children |
 
 `scripts/fetch-deps.sh` downloads the pinned C dependencies into the ignored
-`vendor/` directory: miniaudio 0.11.26 and sherpa-onnx 1.12.23 (header +
-`libsherpa-onnx-c-api.so` + `libonnxruntime.so`).
+`vendor/` directory and verifies every file against a pinned SHA-256: miniaudio
+0.11.26 and sherpa-onnx 1.12.23 (header + `libsherpa-onnx-c-api.so` +
+`libonnxruntime.so`). Overriding a version requires supplying the matching
+`*_SHA256` environment variables.
 
 ## Requirements
 
@@ -77,6 +84,7 @@ this repository. C is used only at the native boundary:
 - Firefox in `PATH` for the ChatGPT and Claude commands
 - Optional: [Hex](https://github.com/anomalyco/hex) in `PATH` for the `dictate`
   and `open Hex` commands
+- `sha256sum` for verified releases and native dependencies
 - A working microphone
 
 ## Install
@@ -95,6 +103,7 @@ The script installs:
 | --- | --- |
 | `~/.local/bin/opencode-voice` | The binary |
 | `~/.local/bin/opencode-voice-help` | Voice command help shown by “help” |
+| `~/.local/share/man/man1/opencode-voice.1` | Man page |
 | `~/.local/lib/opencode-voice/` | Bundled `sherpa-onnx` and `onnxruntime` libraries |
 | `~/.local/share/opencode-voice/models/...` | Offline KWS model |
 | `~/.config/systemd/user/opencode-voice.service` | Autostart user service |
@@ -107,11 +116,21 @@ systemctl --user restart opencode-voice
 journalctl --user -u opencode-voice -f
 ```
 
+The installer verifies the release tarball against its published `.sha256`
+checksum and the wake-word model against a pinned SHA-256 before installing.
+The systemd unit runs with `NoNewPrivileges`, `PrivateTmp` and read-only system
+paths (`ProtectSystem=full`).
+
 ## Usage
 
 ```text
 opencode-voice [OPTIONS]
+opencode-voice doctor [OPTIONS]
+opencode-voice calibrate [--seconds N] [OPTIONS]
+opencode-voice status | pause | resume
 
+  --config <FILE>     Use this configuration file instead of the default
+  --no-config         Ignore configuration files
   --model-dir <DIR>   Directory containing the sherpa-onnx KWS model
   --device <NAME>     Input device name (case-insensitive substring)
   --terminal <NAME>   Terminal emulator to use (default: auto-detect)
@@ -120,10 +139,81 @@ opencode-voice [OPTIONS]
   --cooldown <SECS>   Ignore repeated launches for this long (default: 4)
   --wav <FILE>        Test a WAV file instead of listening to the microphone
   --dry-run           Detect and log, but do not launch a terminal/browser or change Hex
+  --seconds <N>       Calibration duration in seconds (default: 3)
   --list-devices      List available audio input devices and exit
+  --doctor            Check model, microphone, terminal, OpenCode, Hex and notifications
+  --calibrate         Measure room noise and suggest an --energy-gate value
+  --status            Show whether the listener is running, paused or stopped
+  --pause             Pause wake-word detection in the running listener
+  --resume            Resume wake-word detection in the running listener
   -h, --help          Print help
   -V, --version       Print version
 ```
+
+### Configuration
+
+Settings can be stored in `~/.config/opencode-voice/config.toml` (or
+`$XDG_CONFIG_HOME/opencode-voice/config.toml`). Command-line flags override file
+values; `OPENCODE_VOICE_CONFIG` selects another file and `--no-config` ignores
+files entirely.
+
+```toml
+model_dir = "/home/me/.local/share/opencode-voice/models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
+device = "USB"
+terminal = "kitty"
+threshold = 0.20
+energy_gate = 0.004
+cooldown = 4
+yield_to_hex = true
+```
+
+`yield_to_hex = false` disables the automatic yield while Hex is recording.
+
+### Custom voice commands
+
+Add `[[commands]]` sections to the config file to bind a phrase to a local shell
+command. The phrase is tokenized at startup using the keyword model's own
+`tokens.txt` vocabulary and added to the command stream:
+
+```toml
+[[commands]]
+phrase = "my notes"
+command = "kitty -e nvim ~/notes.md"
+
+[[commands]]
+phrase = "night mode"
+command = "swaymsg output '*' color 3000"
+```
+
+Custom commands run detached through `/bin/sh -c` only when their phrase is
+recognized; speech is never interpolated into the command string. Custom phrases
+must not start with a built-in trigger word (such as `open`, `status`, or
+`stop`) and must not duplicate another command, because the streaming keyword
+spotter would fire the built-in command first. Use `--dry-run` to log what
+would run without executing it.
+
+### Listener control
+
+```bash
+opencode-voice status   # prints running/paused/stopped, exit 0 only when active
+opencode-voice pause    # temporarily disable wake-word detection
+opencode-voice resume   # re-enable detection
+```
+
+Control uses tiny files in `$XDG_RUNTIME_DIR/opencode-voice` (override with
+`OPENCODE_VOICE_RUNTIME_DIR`), so no sockets or D-Bus permissions are needed.
+
+### Diagnostics
+
+```bash
+opencode-voice doctor              # check model, mic, terminal, OpenCode, Hex, notifications
+opencode-voice calibrate           # 3-second quiet measurement + suggested energy_gate
+opencode-voice calibrate --seconds 5
+```
+
+`doctor` exits non-zero when a required component is missing. `calibrate` prints
+the measured average/peak RMS and a suggested `energy_gate` value to paste into
+the config file.
 
 Examples:
 
@@ -198,8 +288,9 @@ launcher use your desktop's registered default terminal instead.
 
 - **Misses the phrase:** lower `--threshold` (try `0.10`), speak a little
   closer, or set the correct PipeWire source.
-- **Quiet speech is missed by the efficiency gate:** lower `--energy-gate`
-  (for example `0.001`) or set it to `0` to decode continuously.
+- **Quiet speech is missed by the efficiency gate:** run
+  `opencode-voice calibrate`, or lower `--energy-gate` (for example `0.001`),
+  or set it to `0` to decode continuously.
 - **False triggers:** raise `--threshold` (try `0.20`–`0.30`) or increase
   `--cooldown`.
 - **"Dictate", "continue", "stop", or "help" not recognized:** say the command
@@ -231,8 +322,9 @@ launcher use your desktop's registered default terminal instead.
    main loop.
 3. During the countdown the command and mini keyword streams are fed: `open`,
    `open mini`/`mini`, `open ChatGPT`, `open Claude`, `continue`, `stop`,
-   `dictate`, `open Hex`, `help`, and `never mind`. They use the same loaded
-   model, so there is no second model and no extra idle CPU.
+   `dictate`, `open Hex`, `new session`, `status`, `help`, `never mind`, and any
+   custom `[[commands]]` entries. They use the same loaded model, so there is no
+   second model and no extra idle CPU.
 4. If a command is recognized, the service runs it immediately. Otherwise, if
    no command is heard, the countdown cancels without opening OpenCode.
 5. “Open” starts a normal session after a brief check for a following “mini”,
@@ -242,11 +334,15 @@ launcher use your desktop's registered default terminal instead.
    `opencode --continue`. “Stop” calls the OpenCode API
    (`/api/session/active` and `/api/session/{id}/interrupt`) to interrupt every
    session that is currently generating, even when the terminal is not focused.
-   “Dictate” toggles Hex dictation; “open Hex” opens Hex. “Help” starts
-   `opencode-voice-help` in a new terminal window.
+   “Dictate” toggles Hex dictation; “open Hex” opens Hex. “New session” starts
+   a fresh OpenCode window; “status” reports active OpenCode sessions via a
+   notification. Custom phrases run their configured shell command. “Help”
+   starts `opencode-voice-help` in a new terminal window.
 6. After an action, the streams are reset, stale audio is drained, detached
    children are reaped opportunistically, and the service enters a cooldown
-   (4 seconds for launches, 1 second for stop).
+   (4 seconds for launches, 1 second for stop). The main loop also polls the
+   pause/resume control file every 200 ms; while paused, audio is drained and
+   no wake-word decoding or action happens.
 
 The sherpa-onnx C API exposes only the detected keyword, not per-token
 timestamps. Audio immediately after the wake phrase is therefore not replayed
@@ -260,8 +356,9 @@ against the system `libstdc++`/glibc and the bundled `sherpa-onnx` /
 ## Build
 
 Builds happen on GitHub Actions, not on the T480. The workflow installs Blood
-0.0.19 and Clang on Ubuntu, fetches the pinned native dependencies, then runs
-`blood check`, `blood test`, and `blood build`.
+0.0.19 and Clang on Ubuntu, fetches and verifies the pinned native dependencies,
+then runs `blood check`, `blood test`, and `blood build`. Release tarballs are
+published together with a `.sha256` checksum file.
 
 For local development:
 
@@ -281,8 +378,8 @@ blood build opencode.voice.main -o bin/opencode-voice
 Push a tag to publish a release:
 
 ```sh
-git tag v0.8.0
-git push origin v0.8.0
+git tag v0.9.0
+git push origin v0.9.0
 ```
 
 You can also run the **Build** workflow manually from the Actions tab.
@@ -294,6 +391,7 @@ systemctl --user disable --now opencode-voice
 rm -f ~/.config/systemd/user/opencode-voice.service
 rm -f ~/.local/bin/opencode-voice
 rm -f ~/.local/bin/opencode-voice-help
+rm -f ~/.local/share/man/man1/opencode-voice.1
 rm -rf ~/.local/lib/opencode-voice
 rm -rf ~/.local/share/opencode-voice
 systemctl --user daemon-reload

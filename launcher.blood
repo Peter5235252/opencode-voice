@@ -487,7 +487,7 @@ fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn spawn_detached(program: str, args: Vec<str>, cwd: str) -> Result<(), std.sys.IoError> needs { std.sys.Process } {
+pub fn spawn_detached(program: str, args: Vec<str>, cwd: str) -> Result<(), std.sys.IoError> needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command(program)
     for arg in args.view_of() { std.sys.arg(mut cmd, arg) }
     if !cwd.is_empty() { std.sys.in_dir(mut cmd, cwd) }

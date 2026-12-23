@@ -46,6 +46,7 @@ test "counting notice lists hex commands and replacement id" {
     assert body.contains("I'm listening... 3")
     assert body.contains("dictate")
     assert body.contains("open Hex")
+    assert body.contains("status")
     let args: Vec<str> = listening_args(3, "42")
     assert args.contains("--replace-id")
     assert args.contains("42")

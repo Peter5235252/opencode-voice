@@ -1,0 +1,7 @@
+namespace opencode.voice
+
+test "suggests a clamped energy gate from measured noise" {
+    assert suggest_energy_gate(0.0f32) == 0.001f32
+    assert suggest_energy_gate(0.002f32) == 0.005f32
+    assert suggest_energy_gate(0.5f32) == 0.05f32
+}

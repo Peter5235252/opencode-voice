@@ -9,7 +9,7 @@ test "keywords are tokenized and complete" {
     assert wake_keywords.contains("▁HE Y")
     assert wake_keywords.ends_with("\n")
 
-    let checks: [str; 20] = [
+    let checks: [str; 22] = [
         "▁O P EN",
         "▁O P EN ▁MIN I #0.05",
         "▁MIN I #0.05",
@@ -30,6 +30,8 @@ test "keywords are tokenized and complete" {
         "▁HE X #0.10",
         "▁O P EN ▁MIN I",
         "▁HELP",
+        "▁NEW ▁SE S S I ON #0.08",
+        "▁STA T US #0.12",
     ]
     for check in checks {
         assert has_keyword(command_keywords, check)
@@ -76,6 +78,8 @@ test "classifies all commands" {
     assert classify_command("DICTATE") is .Some(.Dictate)
     assert classify_command("OPEN HEX") is .Some(.OpenHex)
     assert classify_command("HEX") is .Some(.OpenHex)
+    assert classify_command("NEW SESSION") is .Some(.NewSession)
+    assert classify_command("STATUS") is .Some(.Status)
     assert classify_command("something else") is .None
 }
 
@@ -86,4 +90,8 @@ test "command labels and names" {
     assert command_name(.OpenHex) == "open hex"
     assert command_label(.NeverMind) == "NEVER MIND"
     assert command_name(.NeverMind) == "never mind"
+    assert command_label(.NewSession) == "NEW SESSION"
+    assert command_name(.NewSession) == "new session"
+    assert command_label(.Status) == "STATUS"
+    assert command_name(.Status) == "status"
 }

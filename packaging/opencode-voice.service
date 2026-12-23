@@ -3,6 +3,7 @@ Description=OpenCode voice launcher
 Documentation=https://github.com/Peter5235252/opencode-voice
 After=graphical-session.target pipewire.service wireplumber.service
 PartOf=graphical-session.target
+ConditionPathExists=%h/.local/bin/opencode-voice
 
 [Service]
 Type=simple
@@ -13,6 +14,14 @@ RestartSec=3
 Nice=10
 IOSchedulingClass=idle
 NoNewPrivileges=true
+RuntimeDirectory=opencode-voice
+PrivateTmp=true
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
 
 [Install]
 WantedBy=graphical-session.target

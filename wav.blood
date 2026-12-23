@@ -41,20 +41,21 @@ pub fn Wave.close(wave: Wave) needs { VoiceFfi } {
     VoiceFfi.ov_wave_free(wave.handle)
 }
 
-pub fn run_wav(cfg: Config) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+pub fn run_wav(cfg: Config, customs: [CustomCommand]) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
     let wave: Wave = Wave.open(cfg.wav)?
     if wave.sample_rate == 0 {
         wave.close()
         return .Err("WAV file has an invalid sample rate")
     }
-    let detector: Detector = match Detector.new(cfg.model_dir, cfg.threshold, wave.sample_rate) {
+    let extra_keywords: str = custom_keyword_lines(customs)
+    let detector: Detector = match Detector.new(cfg.model_dir, cfg.threshold, wave.sample_rate, extra_keywords) {
         .Ok(d) => d,
         .Err(e) => {
             wave.close()
             return .Err(e)
         },
     }
-    let result: Result<(), str> = run_wav_loop(cfg, wave, detector)
+    let result: Result<(), str> = run_wav_loop(cfg, wave, detector, customs)
     detector.close()
     wave.close()
     result
@@ -69,7 +70,7 @@ fn print_line(line: str) needs { std.sys.Stdio } {
     std.sys.Stdio.write_out("${line}\n") catch { std.sys.IoError { .. } => () }
 }
 
-fn run_wav_loop(cfg: Config, wave: Wave, detector: Detector) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+fn run_wav_loop(cfg: Config, wave: Wave, detector: Detector, customs: [CustomCommand]) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
     let sample_rate: u32 = wave.sample_rate
     let padding: u64 = sample_rate.to_u64() * 6u64
     let total: u64 = wave.length.to_u64() + padding
@@ -119,26 +120,38 @@ fn run_wav_loop(cfg: Config, wave: Wave, detector: Detector) -> Result<(), str> 
                     pending_silence_set = true
                     pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
                 }
-            } else if detector.accept_command(sample_rate, samples) is .Some(hit) {
-                let cmd: VoiceCommand = hit.command
-                if cmd == .Open {
-                    pending_open = true
-                    pending_open_at_ns = elapsed_ns + OPEN_MINI_GRACE_NS
-                    pending_silence_set = true
-                    pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
-                    detector.reset_pending()
-                    if detector.accept_pending(sample_rate, history.view_of()) is .Some(pending) {
-                        print_detected(pending)
-                        return .Ok(())
-                    }
-                    history.clear()
-                    if audio_rms(samples) > OPEN_VOICE_RMS {
-                        pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
-                    }
-                    logf("open detected; waiting briefly for mini, ChatGPT, or Claude")
-                } else {
-                    print_detected(cmd)
-                    return .Ok(())
+            } else if detector.accept_command_keyword(sample_rate, samples) is .Some(keyword) {
+                match classify_command(keyword) {
+                    .Some(cmd) => {
+                        if cmd == .Open {
+                            pending_open = true
+                            pending_open_at_ns = elapsed_ns + OPEN_MINI_GRACE_NS
+                            pending_silence_set = true
+                            pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
+                            detector.reset_pending()
+                            if detector.accept_pending(sample_rate, history.view_of()) is .Some(pending) {
+                                print_detected(pending)
+                                return .Ok(())
+                            }
+                            history.clear()
+                            if audio_rms(samples) > OPEN_VOICE_RMS {
+                                pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
+                            }
+                            logf("open detected; waiting briefly for mini, ChatGPT, or Claude")
+                        } else {
+                            print_detected(cmd)
+                            return .Ok(())
+                        }
+                    },
+                    .None => {
+                        match find_custom_command(customs, keyword) {
+                            .Some(index) => {
+                                print_line("detected: ${customs[index].phrase} (custom)")
+                                return .Ok(())
+                            },
+                            .None => {},
+                        }
+                    },
                 }
             }
         } else if detector.accept_wake(sample_rate, samples) is .Some(detection) {

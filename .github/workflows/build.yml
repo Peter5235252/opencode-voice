@@ -56,21 +56,27 @@ jobs:
           mkdir -p dist/lib
           cp scripts/opencode-voice-help.sh dist/opencode-voice-help
           chmod +x dist/opencode-voice-help
-          cp README.md LICENSE dist/
+          cp README.md LICENSE packaging/opencode-voice.1 dist/
           cp vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.so dist/lib/
           cp vendor/sherpa-onnx/lib/libonnxruntime.so dist/lib/
-          tar -C dist -czf "opencode-voice-${NAME}-x86_64-linux.tar.gz" .
+          TARBALL="opencode-voice-${NAME}-x86_64-linux.tar.gz"
+          tar -C dist -czf "${TARBALL}" .
+          sha256sum "${TARBALL}" > "${TARBALL}.sha256"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: opencode-voice-${{ github.sha }}
-          path: opencode-voice-*-x86_64-linux.tar.gz
+          path: |
+            opencode-voice-*-x86_64-linux.tar.gz
+            opencode-voice-*-x86_64-linux.tar.gz.sha256
           if-no-files-found: error
 
       - name: Publish release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: opencode-voice-*-x86_64-linux.tar.gz
+          files: |
+            opencode-voice-*-x86_64-linux.tar.gz
+            opencode-voice-*-x86_64-linux.tar.gz.sha256
           generate_release_notes: true

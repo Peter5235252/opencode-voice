@@ -1,0 +1,105 @@
+namespace opencode.voice
+
+fn tiny_vocab() -> Vec<str> {
+    let v: Vec<str> = Vec.new<str>()
+    v.push("▁".clone())
+    v.push("A".clone())
+    v.push("B".clone())
+    v.push("▁A".clone())
+    v.push("▁B".clone())
+    v.push("AB".clone())
+    v.push("▁AB".clone())
+    v
+}
+
+test "tokenizes custom phrases with the model vocabulary" {
+    let vocab: Vec<str> = tiny_vocab()
+    assert phrase_keywords("ab", vocab.view_of()) is .Ok("▁AB")
+    assert phrase_keywords("ba", vocab.view_of()) is .Ok("▁B A")
+    assert phrase_keywords("ab ab", vocab.view_of()) is .Ok("▁AB ▁AB")
+    assert phrase_keywords("", vocab.view_of()).is_err()
+    assert phrase_keywords("...", vocab.view_of()).is_err()
+}
+
+test "loads custom commands and matches normalized keywords" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/opencode/ov-custom-test-${std.sys.Process.pid()}"
+        let model_dir: str = "${base}/model"
+        let config_path: str = "${base}/config.toml"
+        try { std.sys.Fs.create_dir("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(base.clone())? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(model_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${model_dir}/tokens.txt", "▁ 0\nA 1\nB 2\n▁A 3\n▁B 4\nAB 5\n▁AB 6\n") catch { std.sys.IoError { .. } => assert false }
+        let text: str = "threshold = 0.20\n\n[[commands]]\nphrase = \"ab\"\ncommand = \"echo hi\"\n\n[[commands]]\nphrase = \"ba\"\ncommand = \"echo bye\"\n"
+        std.sys.write_text(config_path.clone(), text) catch { std.sys.IoError { .. } => assert false }
+        let cfg: Config = default_config()
+        match apply_config_text(mut cfg, text) {
+            .Ok(()) => {},
+            .Err(_) => assert false,
+        }
+        assert cfg.threshold == 0.20f32
+        let commands: Vec<CustomCommand> = match load_custom_commands(config_path, model_dir) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                Vec.new<CustomCommand>()
+            },
+        }
+        assert commands.len() == 2u64
+        assert commands[0].keywords == "▁AB #0.10\n"
+        assert commands[1].keywords == "▁B A #0.10\n"
+        assert find_custom_command(commands.view_of(), "AB") is .Some(0u64)
+        assert find_custom_command(commands.view_of(), "BA") is .Some(1u64)
+        assert find_custom_command(commands.view_of(), "OPEN") is .None
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "rejects malformed custom command entries" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/opencode/ov-custom-bad-${std.sys.Process.pid()}"
+        try { std.sys.Fs.create_dir("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(base.clone())? } catch { std.sys.IoError { .. } => () }
+        let model_dir: str = "${base}/model"
+        try { std.sys.Fs.create_dir(model_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${model_dir}/tokens.txt", "▁ 0\n") catch { std.sys.IoError { .. } => assert false }
+        let config_path: str = "${base}/config.toml"
+        std.sys.write_text(config_path.clone(), "[[commands]]\nphrase = \"ab\"\n") catch { std.sys.IoError { .. } => assert false }
+        assert load_custom_commands(config_path.clone(), model_dir.clone()).is_err()
+        std.sys.write_text(config_path.clone(), "[[commands]]\nphrase = \"ab\"\ncommand = \"echo\"\nother = 1\n") catch { std.sys.IoError { .. } => assert false }
+        assert load_custom_commands(config_path, model_dir).is_err()
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "rejects custom phrases that collide with built-ins or each other" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/opencode/ov-custom-dup-${std.sys.Process.pid()}"
+        let model_dir: str = "${base}/model"
+        try { std.sys.Fs.create_dir("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(base.clone())? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(model_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${model_dir}/tokens.txt", "▁ 0\nA 1\nB 2\n") catch { std.sys.IoError { .. } => assert false }
+        let config_path: str = "${base}/config.toml"
+        std.sys.write_text(config_path.clone(), "[[commands]]\nphrase = \"status\"\ncommand = \"true\"\n") catch { std.sys.IoError { .. } => assert false }
+        assert load_custom_commands(config_path.clone(), model_dir.clone()).is_err()
+        std.sys.write_text(config_path.clone(), "[[commands]]\nphrase = \"ab\"\ncommand = \"true\"\n[[commands]]\nphrase = \"a b\"\ncommand = \"true\"\n") catch { std.sys.IoError { .. } => assert false }
+        assert load_custom_commands(config_path, model_dir).is_err()
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+    }
+}
+
+test "rejects custom phrases that start with built-in command words" {
+    provide { std.sys.Host } {
+        let base: str = "/tmp/opencode/ov-custom-reserved-${std.sys.Process.pid()}"
+        let model_dir: str = "${base}/model"
+        try { std.sys.Fs.create_dir("/tmp/opencode")? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(base.clone())? } catch { std.sys.IoError { .. } => () }
+        try { std.sys.Fs.create_dir(model_dir.clone())? } catch { std.sys.IoError { .. } => () }
+        std.sys.write_text("${model_dir}/tokens.txt", "▁ 0\nA 1\nB 2\n") catch { std.sys.IoError { .. } => assert false }
+        let config_path: str = "${base}/config.toml"
+        std.sys.write_text(config_path.clone(), "[[commands]]\nphrase = \"open notes\"\ncommand = \"true\"\n") catch { std.sys.IoError { .. } => assert false }
+        assert load_custom_commands(config_path, model_dir).is_err()
+        try { std.sys.Fs.remove_tree(base)? } catch { std.sys.IoError { .. } => () }
+    }
+}
