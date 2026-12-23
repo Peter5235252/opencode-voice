@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=OpenCode Voice
+Comment=Offline wake-word launcher for OpenCode and Hex
+Exec=/usr/bin/opencode-voice
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

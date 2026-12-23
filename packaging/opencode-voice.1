@@ -1,4 +1,4 @@
-.TH OPENCODE-VOICE 1 "2026-12-23" "opencode-voice 0.9.0" "User Commands"
+.TH OPENCODE-VOICE 1 "2026-12-23" "opencode-voice 0.9.5" "User Commands"
 .SH NAME
 opencode-voice \- offline wake-word launcher for OpenCode and Hex
 .SH SYNOPSIS
@@ -127,7 +127,33 @@ Voice command help shown by the "help" command.
 Offline keyword-spotting model.
 .TP
 .I ~/.config/systemd/user/opencode-voice.service
-Autostart user service.
+systemd user service (when systemd is used).
+.TP
+.I ~/.config/runit/service/opencode-voice/
+runit user service directory and run script.
+.TP
+.I ~/.config/rc/init.d/opencode-voice
+OpenRC user service script.
+.TP
+.I ~/.config/dinit.d/opencode-voice
+dinit user service description.
+.TP
+.I ~/.config/s6/service/opencode-voice/
+s6 user service directory and run script.
+.TP
+.I ~/.config/autostart/opencode-voice.desktop
+XDG desktop autostart entry used by fallback and user-supervisor modes.
+.TP
+.I ~/.local/state/opencode-voice/opencode-voice.log
+Log file for non-systemd services and autostart.
+.SH SERVICE MANAGERS
+The installer detects the available user service manager and configures one of:
+systemd, runit, OpenRC (0.60+ user services), dinit, s6, SysVinit when run as
+root, or an XDG autostart fallback. Set
+.B OPENCODE_VOICE_SERVICE_MANAGER
+to force one
+.RB ( systemd ", " runit ", " openrc ", " dinit ", " s6 ", " sysvinit ", or
+.IR autostart ).
 .SH EXIT STATUS
 0 on success (including a healthy
 .B doctor

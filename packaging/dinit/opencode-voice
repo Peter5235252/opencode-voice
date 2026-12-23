@@ -1,0 +1,9 @@
+# dinit user service: ~/.config/dinit.d/opencode-voice
+# (system-wide: /etc/dinit.d/opencode-voice)
+type = process
+command = /usr/bin/opencode-voice
+logfile = /var/log/opencode-voice.log
+restart = true
+smooth-recovery = true
+restart-delay = 3
+@meta enable-via boot

@@ -33,7 +33,10 @@ jobs:
         run: bash scripts/fetch-deps.sh
 
       - name: Shell syntax
-        run: bash -n scripts/opencode-voice-help.sh scripts/fetch-deps.sh install.sh
+        run: bash -n scripts/opencode-voice-help.sh scripts/fetch-deps.sh scripts/service-managers.sh install.sh tests/service_managers_test.sh
+
+      - name: Service manager tests
+        run: bash tests/service_managers_test.sh
 
       - name: Check
         run: BLOOD_CC="$GITHUB_WORKSPACE/tools/clang-wrap" blood check
@@ -56,6 +59,8 @@ jobs:
           mkdir -p dist/lib
           cp scripts/opencode-voice-help.sh dist/opencode-voice-help
           chmod +x dist/opencode-voice-help
+          cp scripts/service-managers.sh dist/service-managers.sh
+          chmod +x dist/service-managers.sh
           cp README.md LICENSE packaging/opencode-voice.1 dist/
           cp vendor/sherpa-onnx/lib/libsherpa-onnx-c-api.so dist/lib/
           cp vendor/sherpa-onnx/lib/libonnxruntime.so dist/lib/

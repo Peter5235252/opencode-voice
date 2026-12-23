@@ -1,0 +1,5 @@
+#!/bin/sh
+# System-wide runit service (Void Linux: /etc/sv/opencode-voice -> /var/service).
+# For a per-user install, install.sh generates ~/.config/runit/service/opencode-voice/run.
+exec 2>&1
+exec /usr/bin/opencode-voice
