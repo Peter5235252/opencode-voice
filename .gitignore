@@ -1,3 +1,6 @@
 /dist
 *.tar.gz
 /opencode-voice
+/.blood/
+/bin/
+/vendor/

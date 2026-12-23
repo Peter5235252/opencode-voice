@@ -1,0 +1,35 @@
+#!/bin/sh
+# Clang driver wrapper for Blood builds.
+#
+# Adds RUNPATHs for the unpacked sherpa-onnx libraries (development/CI builds),
+# the installed layout ($ORIGIN/../lib/opencode-voice), a tarball layout
+# ($ORIGIN/lib), and $ORIGIN itself. The executable name contains "clang" so
+# Blood recognizes it as Clang.
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+
+if [ -n "${OPENCODE_VOICE_CLANG:-}" ]; then
+    CLANG_BIN="${OPENCODE_VOICE_CLANG}"
+elif [ -x /usr/bin/clang ]; then
+    CLANG_BIN=/usr/bin/clang
+else
+    CLANG_BIN="$(command -v clang || printf 'clang')"
+fi
+
+compile=0
+for a in "$@"; do
+    case "$a" in
+        -c|-E|-S|--version|-dumpversion|-dumpmachine|-print-*)
+            compile=1
+            ;;
+    esac
+done
+if [ "$compile" -eq 0 ]; then
+    extra="-Wl,-rpath,\$ORIGIN/lib -Wl,-rpath,\$ORIGIN/../lib/opencode-voice -Wl,-rpath,\$ORIGIN"
+    if [ "${OPENCODE_VOICE_DEV_RPATH:-1}" = "1" ] && [ -d "$HERE/vendor/sherpa-onnx/lib" ]; then
+        extra="$extra -Wl,-rpath,$HERE/vendor/sherpa-onnx/lib"
+    fi
+    # shellcheck disable=SC2086
+    exec "$CLANG_BIN" $extra "$@"
+fi
+exec "$CLANG_BIN" "$@"

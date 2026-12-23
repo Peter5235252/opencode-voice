@@ -110,5 +110,5 @@ printf '  help:    %s\n' "${BIN_DIR}/opencode-voice-help"
 printf '  libs:    %s\n' "${LIB_DIR}"
 printf '  model:   %s\n' "${MODEL_DIR}"
 printf '  service: %s\n' "${UNIT_DIR}/opencode-voice.service"
-printf '\nSay "Hey, OpenCode" and then open, open mini, mini, open ChatGPT, open Claude, continue/resume, stop, help, or never mind within 5 seconds; no command cancels.\n'
+printf '\nSay "Hey, OpenCode" and then open, open mini, mini, open ChatGPT, open Claude, continue/resume, stop, dictate, open Hex, help, or never mind within 5 seconds; no command cancels.\n'
 printf 'Logs: journalctl --user -u opencode-voice -f\n'

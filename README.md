@@ -1,9 +1,15 @@
 # opencode-voice
 
-A tiny, fully offline wake-word launcher for Linux. Say **"Hey, OpenCode"** and
-it shows a five-second listening notification. Say a command during the
-countdown; if no command is heard, the countdown cancels without opening
-OpenCode.
+A tiny, fully offline wake-word launcher for Linux — now written in
+[Blood](https://blood-lang.org), Anomaly's new memory-safe systems language.
+Say **"Hey, OpenCode"** and it shows a five-second listening notification. Say a
+command during the countdown; if no command is heard, the countdown cancels
+without opening OpenCode.
+
+The launcher also integrates with **Hex**, Anomaly's local voice dictation app:
+say **"Hey, OpenCode, dictate"** to toggle Hex dictation, or **"Hey, OpenCode,
+open Hex"** to open Hex. When Hex is recording, opencode-voice yields instead of
+acting on wake phrases, so the two voice tools share the microphone quietly.
 
 Voice commands:
 
@@ -18,6 +24,8 @@ Voice commands:
 | “Hey, OpenCode, continue” | Open a terminal and resume the last session with `opencode --continue` |
 | “Hey, OpenCode, resume” | Alias for continue; resumes the last session |
 | “Hey, OpenCode, stop” | Interrupt the active OpenCode response immediately |
+| “Hey, OpenCode, dictate” | Toggle Hex voice dictation (starts Hex first if it isn't running) |
+| “Hey, OpenCode, open Hex” | Start Hex if needed and show its window |
 | “Hey, OpenCode, help” | Open a new terminal window with the voice command help |
 | “Hey, OpenCode, never mind” | Cancel the countdown and do nothing |
 
@@ -25,19 +33,37 @@ Commands can be spoken during the countdown, or immediately after the wake
 phrase. The notification updates every second so you can see how much time is
 left. Because the wake phrase itself contains “open”, an OPEN detected while the
 wake phrase is still being decoded is ignored; an “open” spoken later still
-opens, after a brief check for a following “mini”, “ChatGPT”, or “Claude”.
+opens, after a brief check for a following “mini”, “ChatGPT”, “Claude”, or “Hex”.
 
 Built for a low-power ThinkPad T480:
 
 - **Offline** — no cloud, no API keys, microphone audio stays on the machine.
 - **Lightweight** — 3.3M-parameter sherpa-onnx keyword spotter (~20 MB model).
-- **Efficient** — one worker goroutine, one shared 3.3M-parameter model, and 16 kHz
-  mono where PipeWire can provide it. A tiny RMS gate skips wake-word decoding
-  while the room is quiet, so idle CPU is near zero. The command and mini
-  keyword streams run only during the five-second listening window, and active
-  decoding still uses only a fraction of one CPU core.
-- **Simple** — Go binary + user systemd service. No Electron, no Python, no
-  background daemon framework.
+- **Efficient** — 16 kHz mono where PipeWire/PulseAudio/ALSA can provide it via
+  miniaudio. A tiny RMS gate skips wake-word decoding while the room is quiet, so
+  idle CPU is near zero. The command and mini keyword streams run only during
+  the five-second listening window, and active decoding still uses only a
+  fraction of one CPU core.
+- **Simple** — one Blood binary + user systemd service. No Electron, no Python,
+  no background daemon framework, no Go toolchain.
+
+## Blood port
+
+The original Go implementation was replaced by a single pure-Blood package in
+this repository. C is used only at the native boundary:
+
+| File | Purpose |
+| --- | --- |
+| `main.blood`, `config.blood`, `gate.blood`, `detector.blood` | CLI/config, wake gate, keyword classification, listener loop |
+| `launcher.blood`, `notify.blood`, `opencode.blood` | terminal/browser launching, countdown notification, OpenCode API |
+| `hex.blood`, `help.blood`, `wav.blood` | Hex CLI integration, embedded help, offline WAV test mode |
+| `ffi.blood`, `native/audio.c` | miniaudio capture shim polled non-blockingly by Blood |
+| `native/sherpa_shim.c` | minimal C ABI shim over the sherpa-onnx keyword spotter |
+| `native/process.c` | opportunistic reaping of detached terminal/browser children |
+
+`scripts/fetch-deps.sh` downloads the pinned C dependencies into the ignored
+`vendor/` directory: miniaudio 0.11.26 and sherpa-onnx 1.12.23 (header +
+`libsherpa-onnx-c-api.so` + `libonnxruntime.so`).
 
 ## Requirements
 
@@ -49,6 +75,8 @@ Built for a low-power ThinkPad T480:
 - `libnotify` (`notify-send`) for the listening countdown
 - OpenCode in `PATH`
 - Firefox in `PATH` for the ChatGPT and Claude commands
+- Optional: [Hex](https://github.com/anomalyco/hex) in `PATH` for the `dictate`
+  and `open Hex` commands
 - A working microphone
 
 ## Install
@@ -91,7 +119,7 @@ opencode-voice [OPTIONS]
   --energy-gate <RMS> Skip wake decoding below this RMS (0 disables, default: 0.003)
   --cooldown <SECS>   Ignore repeated launches for this long (default: 4)
   --wav <FILE>        Test a WAV file instead of listening to the microphone
-  --dry-run           Detect and log, but do not launch a terminal/browser or stop OpenCode
+  --dry-run           Detect and log, but do not launch a terminal/browser or change Hex
   --list-devices      List available audio input devices and exit
   -h, --help          Print help
   -V, --version       Print version
@@ -120,6 +148,26 @@ then `CONTINUE (continue)` instead of stopping at the wake phrase.
 If the default source is not the microphone you want, set it in PipeWire or
 pass `--device` to the service. A substring is enough, for example
 `--device "Belső hangforrás"`.
+
+### OpenCode and Hex integration
+
+- **OpenCode** commands use the local `opencode` CLI (`opencode`, `opencode
+  mini`, `opencode --continue`). **Stop** calls `opencode api` to interrupt every
+  session that is currently generating, even when the terminal is not focused.
+- **Hex** commands use only the local `hex` CLI. **“dictate”** runs
+  `hex dictation toggle`; if Hex isn't running (exit code 3), it runs
+  `hex start` and retries the toggle. **“open Hex”** runs `hex start` then
+  `hex window show` (when supported). Nothing is sent over the network.
+- **Yielding to Hex:** when a wake phrase is heard, opencode-voice asks
+  `hex status --json` whether Hex is recording or transcribing. If it is, the
+  wake phrase is ignored and the detector resets, so dictation speech never
+  triggers OpenCode commands.
+- **Spelling:** Hex's own vocabulary helps it write `OpenCode` correctly. A
+  good one-time setup next to Hex is:
+
+  ```bash
+  hex vocabulary add OpenCode --sounds-like "open code,opencoat"
+  ```
 
 ### Terminal support
 
@@ -154,78 +202,87 @@ launcher use your desktop's registered default terminal instead.
   (for example `0.001`) or set it to `0` to decode continuously.
 - **False triggers:** raise `--threshold` (try `0.20`–`0.30`) or increase
   `--cooldown`.
-- **"Continue", "stop", or "help" not recognized:** say the command during the
-  five-second listening window. “Help” uses a slightly lower per-keyword
-  threshold because it is a short word.
+- **"Dictate", "continue", "stop", or "help" not recognized:** say the command
+  during the five-second listening window. “Help” uses a slightly lower
+  per-keyword threshold because it is a short word.
+- **Hex commands say it isn't installed:** install Hex and make sure `hex` is
+  in `PATH` (or keep Hex running so `hex status --json` can answer).
 - **The wrong terminal opens:** pass `--terminal <NAME>`, set
   `OPENCODE_VOICE_TERMINAL=...`, or install `xdg-terminal-exec` and configure
   your preferred terminal there.
 - **No notification appears:** install `libnotify` (`notify-send`). Voice
   commands still work without it; only the visual countdown is missing.
-- To add another pronunciation, edit `wakeKeywords` or `commandKeywords` in
-  `detector.go`. The keywords are sentencepiece/BPE pieces and can be
+- To add another pronunciation, edit `wake_keywords` or `command_keywords` in
+  `detector.blood`. The keywords are sentencepiece/BPE pieces and can be
   generated with the model's `bpe.model`.
 
 ## How it works
 
-1. `miniaudio` (through the Go `malgo` bindings) opens the default input at
-   16 kHz mono and copies samples out of the realtime audio callback.
-2. A buffered channel hands samples to a single worker goroutine in 100 ms
-   chunks.
-3. A cheap RMS gate drops quiet chunks and keeps a half-second preroll. When
-   speech starts it replays the preroll, then feeds the always-on wake stream
-   to a sherpa-onnx Zipformer2 keyword spotter. After a second of silence the
-   wake stream is reset, so idle CPU stays near zero. When “Hey, OpenCode” is
-   recognized, it shows a `notify-send` notification and starts a five-second
-   countdown.
-4. During the countdown the command and mini keyword streams are fed: `open`,
+1. The miniaudio C shim (`native/audio.c`) opens the default input at 16 kHz
+   mono and copies samples from the realtime audio callback into a
+   mutex-protected ring buffer. Blood polls the ring every 100 ms chunk without
+   blocking.
+2. A cheap RMS gate drops quiet chunks and keeps a half-second preroll. When
+   speech starts it replays the preroll, then feeds the always-on wake stream to
+   a sherpa-onnx Zipformer2 keyword spotter (through
+   `native/sherpa_shim.c`). After a second of silence the wake stream is reset,
+   so idle CPU stays near zero. When “Hey, OpenCode” is recognized, it shows a
+   `notify-send` notification and starts a five-second countdown driven by the
+   main loop.
+3. During the countdown the command and mini keyword streams are fed: `open`,
    `open mini`/`mini`, `open ChatGPT`, `open Claude`, `continue`, `stop`,
-   `help`, and `never mind`. They use the same loaded model, so there is no
-   second model and no extra idle CPU.
-5. If a command is recognized, the service runs it immediately. Otherwise,
-   after five seconds it launches the detected terminal with `opencode`.
-6. “Open” starts a normal session after a brief check for a following “mini”,
-   “ChatGPT”, or “Claude”. “Open mini” and “Mini” run `opencode mini`.
+   `dictate`, `open Hex`, `help`, and `never mind`. They use the same loaded
+   model, so there is no second model and no extra idle CPU.
+4. If a command is recognized, the service runs it immediately. Otherwise, if
+   no command is heard, the countdown cancels without opening OpenCode.
+5. “Open” starts a normal session after a brief check for a following “mini”,
+   “ChatGPT”, “Claude”, or “Hex”. “Open mini” and “Mini” run `opencode mini`.
    “Open ChatGPT” and “Open Claude” run `firefox --new-tab` with
    `https://chatgpt.com` or `https://claude.ai`. “Continue” starts
    `opencode --continue`. “Stop” calls the OpenCode API
    (`/api/session/active` and `/api/session/{id}/interrupt`) to interrupt every
    session that is currently generating, even when the terminal is not focused.
-   “Help” starts `opencode-voice-help` in a new terminal window.
-7. After an action, the streams are reset, stale audio is drained, and the
-   service enters a cooldown (4 seconds for launches, 1 second for stop).
+   “Dictate” toggles Hex dictation; “open Hex” opens Hex. “Help” starts
+   `opencode-voice-help` in a new terminal window.
+6. After an action, the streams are reset, stale audio is drained, detached
+   children are reaped opportunistically, and the service enters a cooldown
+   (4 seconds for launches, 1 second for stop).
 
-The Go sherpa-onnx binding exposes only the detected keyword, not per-token
+The sherpa-onnx C API exposes only the detected keyword, not per-token
 timestamps. Audio immediately after the wake phrase is therefore not replayed
 into the command stream; commands are taken from the live stream during the
 countdown.
 
 The model and binary are built for x86_64 Linux. The release binary links
 against the system `libstdc++`/glibc and the bundled `sherpa-onnx` /
-`onnxruntime` shared libraries, and does not require Go at runtime.
+`onnxruntime` shared libraries, and does not require Go or Blood at runtime.
 
 ## Build
 
-Builds happen on GitHub Actions, not on the T480. The workflow uses an
-`archlinux:latest` container, installs Go and the gcc toolchain, then runs
-`go vet ./...`, `go test ./...`, and `go build`.
+Builds happen on GitHub Actions, not on the T480. The workflow installs Blood
+0.0.19 and Clang on Ubuntu, fetches the pinned native dependencies, then runs
+`blood check`, `blood test`, and `blood build`.
 
 For local development:
 
-```bash
-go test ./...
-go build
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+bash scripts/fetch-deps.sh
+export BLOOD_CC="$PWD/tools/clang-wrap"
+blood check
+blood test
+blood build opencode.voice.main -o bin/opencode-voice
 ```
 
-The workflow sets the binary's RUNPATH to `$ORIGIN/../lib/opencode-voice` and
-ships `libsherpa-onnx-c-api.so` and `libonnxruntime.so` in the release tarball,
-so the binary finds them from `~/.local/lib/opencode-voice` after installation.
+`tools/clang-wrap` is required so the linker records a RUNPATH for the vendored
+`libsherpa-onnx-c-api.so` / `libonnxruntime.so` (for release builds set
+`OPENCODE_VOICE_DEV_RPATH=0` to keep only `$ORIGIN`/`lib` paths).
 
 Push a tag to publish a release:
 
-```bash
-git tag v0.6.0
-git push origin v0.6.0
+```sh
+git tag v0.8.0
+git push origin v0.8.0
 ```
 
 You can also run the **Build** workflow manually from the Actions tab.
@@ -248,4 +305,4 @@ MIT — Copyright (c) 2026 Cseman Péter.
 
 The wake-word model is
 [`sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01`](https://github.com/k2-fsa/sherpa-onnx/releases/tag/kws-models)
-and is licensed separately by its authors.
+and is licensed separately by its authors. miniaudio is public domain/MIT-0.

@@ -1,0 +1,101 @@
+namespace opencode.voice
+
+fn continue_run() -> RunCommand {
+    RunCommand { program: "opencode".clone(), args: owned_names(["--continue"]) }
+}
+
+test "builds opencode mini command" {
+    provide { std.sys.Host } {
+        assert run_command_for(.Mini).shell_line() == "opencode mini"
+    }
+}
+
+test "builds browser commands" {
+    provide { std.sys.Host } {
+        assert run_command_for(.ChatGpt).shell_line() == "firefox --new-tab https://chatgpt.com"
+        assert run_command_for(.Claude).shell_line() == "firefox --new-tab https://claude.ai"
+    }
+    assert browser_url(.ChatGpt) is .Some("https://chatgpt.com")
+    assert browser_url(.Claude) is .Some("https://claude.ai")
+    assert browser_url(.New) is .None
+}
+
+test "maps environment aliases" {
+    assert definition_for_alias("xterm-kitty") is .Some(kitty) && kitty.command == "kitty"
+    assert definition_for_alias("WezTerm") is .Some(wez) && wez.command == "wezterm"
+    assert definition_for_alias("org.gnome.Terminal") is .Some(gnome) && gnome.command == "gnome-terminal"
+    assert definition_for_alias("vscode") is .None
+}
+
+test "builds kitty arguments" {
+    let want: Vec<str> = owned_names([
+        "--detach", "--title", "OpenCode", "--directory", "/home/tester",
+        "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.Kitty, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "builds ghostty arguments" {
+    let want: Vec<str> = owned_names([
+        "--title=OpenCode", "--working-directory=/home/tester", "-e",
+        "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.Ghostty, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "builds alacritty arguments" {
+    let want: Vec<str> = owned_names([
+        "--working-directory", "/home/tester", "--title", "OpenCode", "-e",
+        "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.Alacritty, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "builds konsole arguments" {
+    let want: Vec<str> = owned_names([
+        "--separate", "--workdir", "/home/tester", "--title", "OpenCode", "-e",
+        "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.Konsole, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "builds gnome terminal arguments" {
+    let want: Vec<str> = owned_names([
+        "--window", "--title=OpenCode", "--working-directory=/home/tester", "--",
+        "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.Gnome, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "builds wezterm arguments" {
+    let want: Vec<str> = owned_names([
+        "start", "--cwd", "/home/tester", "--", "opencode", "--continue",
+    ])
+    let got: Vec<str> = terminal_args(.WezTerm, "OpenCode", "/home/tester", continue_run())
+    assert got.len() == want.len()
+    for i in 0..want.len() { assert got[i] == want[i] }
+}
+
+test "quotes commands for tilix" {
+    let run: RunCommand = RunCommand {
+        program: "opencode".clone(),
+        args: owned_names(["--title", "two words"]),
+    }
+    assert run.shell_line() == "opencode --title 'two words'"
+    assert shell_quote("it's") == "'it'\\''s'"
+    let tar: Vec<str> = terminal_args(.Tilix, "OpenCode", "/home/tester", run)
+    assert tar[0] == "--title=OpenCode"
+    assert tar[1] == "--working-directory=/home/tester"
+    assert tar[2] == "-e"
+    assert tar[3] == "opencode --title 'two words'"
+}

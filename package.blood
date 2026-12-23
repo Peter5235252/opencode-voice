@@ -1,0 +1,26 @@
+Package {
+    name: "opencode.voice"
+    entry: "opencode.voice.main"
+    toolchain: "0.0.19"
+    ffi: Ffi {
+        symbols: [
+            "ov_audio_probe_new", "ov_audio_probe_count", "ov_audio_probe_name", "ov_audio_probe_free",
+            "ov_audio_capture_open", "ov_audio_capture_read", "ov_audio_capture_drain",
+            "ov_audio_capture_sample_rate", "ov_audio_capture_close",
+            "ov_detector_create", "ov_detector_accept_wake", "ov_detector_accept_command",
+            "ov_detector_accept_mini", "ov_detector_accept_pending",
+            "ov_detector_reset_wake", "ov_detector_reset_command", "ov_detector_reset_mini",
+            "ov_detector_reset_pending", "ov_detector_reset_all", "ov_detector_free",
+            "ov_wave_read", "ov_wave_rate", "ov_wave_len", "ov_wave_copy", "ov_wave_free",
+            "ov_reap_children",
+        ]
+        linux: Link {
+            c_sources: ["native/audio.c", "native/sherpa_shim.c", "native/process.c"]
+            include_dirs: ["native", "vendor", "vendor/sherpa-onnx/include"]
+            c_flags: ["-std=c11", "-O2", "-Wall", "-Wextra"]
+            libs: ["sherpa-onnx-c-api", "onnxruntime", "m", "dl", "pthread"]
+            lib_dirs: ["vendor/sherpa-onnx/lib"]
+            ld_flags: [r"-Wl,-rpath,$ORIGIN"]
+        }
+    }
+}

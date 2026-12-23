@@ -1,0 +1,93 @@
+/// Native FFI boundary: miniaudio capture and sherpa-onnx keyword spotting.
+namespace opencode.voice
+
+pub extern service VoiceFfi {
+    fn ov_audio_probe_new(mut err: [u8]) -> Option<std.ffi.MutPtr<u8>> = "ov_audio_probe_new";
+    fn ov_audio_probe_count(probe: std.ffi.MutPtr<u8>) -> i32 = "ov_audio_probe_count";
+    fn ov_audio_probe_name(probe: std.ffi.MutPtr<u8>, index: i32, mut out: [u8]) -> i32 = "ov_audio_probe_name";
+    fn ov_audio_probe_free(probe: std.ffi.MutPtr<u8>) = "ov_audio_probe_free";
+
+    fn ov_audio_capture_open(
+        query: Option<std.ffi.CStr>,
+        sample_rate: u32,
+        mut out_name: [u8],
+        mut out_matches: i32,
+        mut err: [u8],
+    ) -> Option<std.ffi.MutPtr<u8>> = "ov_audio_capture_open";
+    fn ov_audio_capture_read(cap: std.ffi.MutPtr<u8>, mut out: [f32]) -> i32 = "ov_audio_capture_read";
+    fn ov_audio_capture_drain(cap: std.ffi.MutPtr<u8>) = "ov_audio_capture_drain";
+    fn ov_audio_capture_sample_rate(cap: std.ffi.MutPtr<u8>) -> u32 = "ov_audio_capture_sample_rate";
+    fn ov_audio_capture_close(cap: std.ffi.MutPtr<u8>) = "ov_audio_capture_close";
+
+    fn ov_detector_create(
+        encoder: std.ffi.CStr,
+        decoder: std.ffi.CStr,
+        joiner: std.ffi.CStr,
+        tokens: std.ffi.CStr,
+        wake_keywords: std.ffi.CStr,
+        command_keywords: std.ffi.CStr,
+        mini_keywords: std.ffi.CStr,
+        pending_keywords: std.ffi.CStr,
+        threshold: f32,
+    ) -> Option<std.ffi.MutPtr<u8>> = "ov_detector_create";
+    fn ov_detector_accept_wake(
+        det: std.ffi.MutPtr<u8>,
+        sample_rate: i32,
+        samples: [f32],
+        mut out: [u8],
+    ) -> i32 = "ov_detector_accept_wake";
+    fn ov_detector_accept_command(
+        det: std.ffi.MutPtr<u8>,
+        sample_rate: i32,
+        samples: [f32],
+        mut out: [u8],
+    ) -> i32 = "ov_detector_accept_command";
+    fn ov_detector_accept_mini(
+        det: std.ffi.MutPtr<u8>,
+        sample_rate: i32,
+        samples: [f32],
+        mut out: [u8],
+    ) -> i32 = "ov_detector_accept_mini";
+    fn ov_detector_accept_pending(
+        det: std.ffi.MutPtr<u8>,
+        sample_rate: i32,
+        samples: [f32],
+        mut out: [u8],
+    ) -> i32 = "ov_detector_accept_pending";
+    fn ov_detector_reset_wake(det: std.ffi.MutPtr<u8>) = "ov_detector_reset_wake";
+    fn ov_detector_reset_command(det: std.ffi.MutPtr<u8>) = "ov_detector_reset_command";
+    fn ov_detector_reset_mini(det: std.ffi.MutPtr<u8>) = "ov_detector_reset_mini";
+    fn ov_detector_reset_pending(det: std.ffi.MutPtr<u8>) = "ov_detector_reset_pending";
+    fn ov_detector_reset_all(det: std.ffi.MutPtr<u8>) = "ov_detector_reset_all";
+    fn ov_detector_free(det: std.ffi.MutPtr<u8>) = "ov_detector_free";
+
+    fn ov_wave_read(path: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "ov_wave_read";
+    fn ov_wave_rate(wave: std.ffi.MutPtr<u8>) -> i32 = "ov_wave_rate";
+    fn ov_wave_len(wave: std.ffi.MutPtr<u8>) -> i32 = "ov_wave_len";
+    fn ov_wave_copy(wave: std.ffi.MutPtr<u8>, offset: i32, mut out: [f32]) -> i32 = "ov_wave_copy";
+    fn ov_wave_free(wave: std.ffi.MutPtr<u8>) = "ov_wave_free";
+
+    fn ov_reap_children() = "ov_reap_children";
+}
+
+/// Reads a NUL-terminated C buffer into an owned Blood string.
+pub fn cbuf_text(buf: [u8]) -> str {
+    let end: u64 = buf.len()
+    for i in 0..buf.len() {
+        if buf[i] == 0u8 {
+            end = i
+            break
+        }
+    }
+    try { std.text.from_utf8_slice(buf[0..end])? } catch { std.Malformed { .. } => "" }
+}
+
+/// stderr log line, matching the Go implementation's `logf`.
+pub fn logf(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+/// Reaps exited detached terminal/browser children so the service leaks no zombies.
+pub fn reap_detached_children() needs { VoiceFfi } {
+    VoiceFfi.ov_reap_children()
+}

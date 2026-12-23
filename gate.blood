@@ -1,0 +1,109 @@
+/// Tiny RMS gate in front of the always-on wake-word spotter.
+namespace opencode.voice
+
+@derive(std.Eq, Copy)
+pub enum GateAction {
+    Skip,
+    Deactivate,
+    Feed,
+}
+
+/// Keeps a short preroll so the beginning of a word is not clipped, and keeps
+/// decoding for a second of silence so pauses inside a phrase do not split it.
+pub struct WakeGate {
+    pub threshold: f32
+    pub preroll: Vec<f32>
+    pub preroll_cap: u64
+    pub quiet_samples: u64
+    pub quiet_limit: u64
+    pub active: bool
+}
+
+pub fn WakeGate.new(sample_rate: u32, threshold: f32) -> WakeGate {
+    let sr: u32 = if sample_rate < 8000 { 8000 } else { sample_rate }
+    WakeGate {
+        threshold,
+        preroll: Vec.with_capacity(sr.to_u64() / 2u64),
+        preroll_cap: sr.to_u64() / 2u64,
+        quiet_samples: 0u64,
+        quiet_limit: sr.to_u64(),
+        active: false,
+    }
+}
+
+pub fn audio_rms(samples: [f32]) -> f32 {
+    if samples.len() == 0 {
+        return 0.0
+    }
+    let sum: f32 = 0.0
+    for sample in samples {
+        sum += sample * sample
+    }
+    (sum / samples.len().to_f32()).sqrt()
+}
+
+fn push_preroll(mut g: WakeGate, samples: [f32]) {
+    for s in samples {
+        g.preroll.push(s)
+    }
+    if g.preroll.len() > g.preroll_cap {
+        g.preroll.drop_front(g.preroll.len() - g.preroll_cap)
+    }
+}
+
+pub fn WakeGate.reset(mut g: WakeGate) {
+    g.active = false
+    g.quiet_samples = 0
+    g.preroll.clear()
+}
+
+pub fn WakeGate.filter(mut g: WakeGate, samples: [f32]) -> (GateAction, Vec<f32>) {
+    if samples.len() == 0 {
+        return (.Skip, Vec.new<f32>())
+    }
+    if g.threshold <= 0.0 {
+        let out: Vec<f32> = Vec.with_capacity(samples.len())
+        for s in samples { out.push(s) }
+        return (.Feed, out)
+    }
+
+    let rms: f32 = audio_rms(samples)
+    if !g.active {
+        if rms < g.threshold {
+            push_preroll(mut g, samples)
+            return (.Skip, Vec.new<f32>())
+        }
+        g.active = true
+        g.quiet_samples = 0
+        let out: Vec<f32> = Vec.with_capacity(g.preroll.len() + samples.len())
+        for s in g.preroll.view_of() { out.push(s) }
+        for s in samples { out.push(s) }
+        g.preroll.clear()
+        return (.Feed, out)
+    }
+
+    if rms >= g.threshold {
+        g.quiet_samples = 0
+    } else {
+        g.quiet_samples += samples.len()
+    }
+
+    if g.quiet_samples >= g.quiet_limit {
+        g.reset()
+        return (.Deactivate, Vec.new<f32>())
+    }
+
+    let out: Vec<f32> = Vec.with_capacity(samples.len())
+    for s in samples { out.push(s) }
+    (.Feed, out)
+}
+
+pub fn push_pending_history(mut history: Vec<f32>, samples: [f32], sample_rate: u32) {
+    let max_samples: u64 = sample_rate.to_u64() * 2u64
+    for s in samples {
+        history.push(s)
+    }
+    if history.len() > max_samples {
+        history.drop_front(history.len() - max_samples)
+    }
+}

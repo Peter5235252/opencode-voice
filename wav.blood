@@ -1,0 +1,173 @@
+/// Offline WAV test mode: runs the detector over a file followed by silence.
+namespace opencode.voice
+
+@derive(Copy)
+pub struct Wave {
+    pub handle: std.ffi.MutPtr<u8>
+    pub sample_rate: u32
+    pub length: u32
+}
+
+pub fn Wave.open(path: str) -> Result<Wave, str> needs { std.mem.Arena, VoiceFfi } {
+    let result: std.Result<Option<std.ffi.MutPtr<u8>>, std.Malformed> = try {
+        let c_path: std.ffi.CStr = std.ffi.CStr.from_str(path)?
+        .Ok(VoiceFfi.ov_wave_read(c_path))
+    } catch {
+        std.Malformed { .. } => .Err(std.Malformed { at: 0 }),
+    }
+    let opened: Option<std.ffi.MutPtr<u8>> = match result {
+        .Ok(h) => h,
+        .Err(_) => return .Err("WAV path contains a NUL byte"),
+    }
+    let handle: std.ffi.MutPtr<u8> = match opened {
+        .Some(h) => h,
+        .None => return .Err("could not read WAV file: ${path}"),
+    }
+    let rate: i32 = VoiceFfi.ov_wave_rate(handle)
+    let length: i32 = VoiceFfi.ov_wave_len(handle)
+    .Ok(Wave {
+        handle,
+        sample_rate: if rate < 0 { 0u32 } else { rate.to_u32() },
+        length: if length < 0 { 0u32 } else { length.to_u32() },
+    })
+}
+
+pub fn Wave.read_chunk(wave: Wave, offset: u32, mut out: [f32]) -> u32 needs { VoiceFfi } {
+    let n: i32 = VoiceFfi.ov_wave_copy(wave.handle, offset.to_i32(), mut out)
+    if n <= 0 { 0u32 } else { n.to_u32() }
+}
+
+pub fn Wave.close(wave: Wave) needs { VoiceFfi } {
+    VoiceFfi.ov_wave_free(wave.handle)
+}
+
+pub fn run_wav(cfg: Config) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    let wave: Wave = Wave.open(cfg.wav)?
+    if wave.sample_rate == 0 {
+        wave.close()
+        return .Err("WAV file has an invalid sample rate")
+    }
+    let detector: Detector = match Detector.new(cfg.model_dir, cfg.threshold, wave.sample_rate) {
+        .Ok(d) => d,
+        .Err(e) => {
+            wave.close()
+            return .Err(e)
+        },
+    }
+    let result: Result<(), str> = run_wav_loop(cfg, wave, detector)
+    detector.close()
+    wave.close()
+    result
+}
+
+fn print_detected(cmd: VoiceCommand) needs { std.sys.Stdio } {
+    let line: str = "detected: ${command_label(cmd)} (${command_name(cmd)})\n"
+    std.sys.Stdio.write_out(line) catch { std.sys.IoError { .. } => () }
+}
+
+fn print_line(line: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out("${line}\n") catch { std.sys.IoError { .. } => () }
+}
+
+fn run_wav_loop(cfg: Config, wave: Wave, detector: Detector) -> Result<(), str> needs { std.sys.Host, std.mem.Arena, VoiceFfi } {
+    let sample_rate: u32 = wave.sample_rate
+    let padding: u64 = sample_rate.to_u64() * 6u64
+    let total: u64 = wave.length.to_u64() + padding
+    let chunk_buf: [f32] = std.slice.new<f32>(AUDIO_CHUNK, 0.0)
+
+    let elapsed_ns: u64 = 0u64
+    let listening_until_ns: u64 = 0u64
+    let listening: bool = false
+    let wake_keyword: str = ""
+    let pending_open: bool = false
+    let pending_open_at_ns: u64 = 0u64
+    let pending_silence_set: bool = false
+    let pending_silence_at_ns: u64 = 0u64
+    let history: Vec<f32> = Vec.with_capacity(sample_rate.to_u64() * 2u64)
+
+    let offset: u64 = 0u64
+    while offset < total {
+        let end: u64 = if offset + AUDIO_CHUNK > total { total } else { offset + AUDIO_CHUNK }
+        let count: u64 = end - offset
+        let copied: u32 = 0u32
+        if offset < wave.length.to_u64() {
+            let want: u64 = if count > AUDIO_CHUNK { AUDIO_CHUNK } else { count }
+            copied = wave.read_chunk(offset.to_u32(), mut chunk_buf) // copies up to whole buffer; trimmed below
+            if copied.to_u64() > want { copied = want.to_u32() }
+        }
+        let i: u64 = copied.to_u64()
+        while i < count {
+            chunk_buf[i] = 0.0
+            i += 1u64
+        }
+        let samples: [f32] = chunk_buf[0..count]
+
+        if listening {
+            if !pending_open {
+                push_pending_history(mut history, samples, sample_rate)
+            }
+            if detector.accept_mini(sample_rate, samples) {
+                print_detected(.Mini)
+                return .Ok(())
+            }
+            if pending_open {
+                if detector.accept_pending(sample_rate, samples) is .Some(cmd) {
+                    print_detected(cmd)
+                    return .Ok(())
+                }
+                if audio_rms(samples) > OPEN_VOICE_RMS {
+                    pending_silence_set = true
+                    pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
+                }
+            } else if detector.accept_command(sample_rate, samples) is .Some(hit) {
+                let cmd: VoiceCommand = hit.command
+                if cmd == .Open {
+                    pending_open = true
+                    pending_open_at_ns = elapsed_ns + OPEN_MINI_GRACE_NS
+                    pending_silence_set = true
+                    pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
+                    detector.reset_pending()
+                    if detector.accept_pending(sample_rate, history.view_of()) is .Some(pending) {
+                        print_detected(pending)
+                        return .Ok(())
+                    }
+                    history.clear()
+                    if audio_rms(samples) > OPEN_VOICE_RMS {
+                        pending_silence_at_ns = elapsed_ns + OPEN_SILENCE_GRACE_NS
+                    }
+                    logf("open detected; waiting briefly for mini, ChatGPT, or Claude")
+                } else {
+                    print_detected(cmd)
+                    return .Ok(())
+                }
+            }
+        } else if detector.accept_wake(sample_rate, samples) is .Some(detection) {
+            print_line("detected: ${detection.keyword} (listening)")
+            wake_keyword = detection.keyword
+            listening = true
+            listening_until_ns = elapsed_ns + LISTEN_WINDOW_NS
+            pending_open = false
+            pending_silence_set = false
+            history.clear()
+            detector.reset_command()
+            detector.reset_mini()
+            detector.reset_pending()
+        }
+
+        elapsed_ns += (count * 1_000_000_000u64) / sample_rate.to_u64()
+
+        let open_due: bool = (pending_silence_set && elapsed_ns >= pending_silence_at_ns) || (pending_open && elapsed_ns >= pending_open_at_ns)
+        if open_due {
+            print_detected(.Open)
+            return .Ok(())
+        }
+        if listening && elapsed_ns >= listening_until_ns {
+            print_line("detected: ${wake_keyword} (canceled after 5s)")
+            return .Ok(())
+        }
+        offset = end
+    }
+
+    print_line("no keyword detected")
+    .Ok(())
+}

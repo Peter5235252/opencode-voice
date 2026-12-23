@@ -1,0 +1,185 @@
+/// Hex (Anomaly's local voice dictation) integration.
+///
+/// opencode-voice talks to Hex only through its local `hex` CLI. It uses
+/// `hex status --json` to yield while Hex is recording (so both never act on
+/// the same speech) and `hex dictation toggle` / `hex start` for the
+/// "dictate" and "open Hex" voice commands.
+namespace opencode.voice
+
+pub const HEX_INSTALL_HINT: str = "Hex was not found in PATH. Install Hex from https://github.com/anomalyco/hex"
+
+pub struct HexStatus {
+    pub running: bool
+    pub listener_status: str
+    pub capture_state: str
+    pub capture_recording: Option<str>
+}
+
+pub fn HexStatus.is_recording(s: HexStatus) -> bool {
+    s.capture_recording is .Some(_) || s.capture_state == "recording" || s.capture_state == "transcribing"
+}
+
+pub fn parse_hex_status(output: str) -> Option<HexStatus> {
+    let bytes: Vec<u8> = std.bytes.of_str(output)
+    let root: std.json.Cursor = std.json.Cursor.new(bytes.view_of())
+    let ok: bool = try {
+        if !(root.kind()? is std.json.Kind.Object) { return .None }
+        true
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if !ok { return .None }
+
+    let listener_running: bool = try {
+        match root.opt_field("listener")? {
+            .Some(listener) => listener.bool_or("running", false)?,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let listener_status: str = try {
+        match root.opt_field("listener")? {
+            .Some(listener) => listener.str_or("status", "")?,
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let capture_state: str = try {
+        match root.opt_field("capture")? {
+            .Some(capture) => capture.str_or("state", "")?,
+            .None => "",
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let capture_recording: Option<str> = try {
+        match root.opt_field("capture")? {
+            .Some(capture) => capture.opt_str("recording")?,
+            .None => .None,
+        }
+    } catch {
+        std.json.Bad { .. } => return .None,
+    }
+    .Some(HexStatus {
+        running: listener_running,
+        listener_status,
+        capture_state,
+        capture_recording,
+    })
+}
+
+fn exit_code(status: std.sys.Exit) -> i32 {
+    match status {
+        std.sys.Exit.Code { code } => code.to_i32(),
+        _ => -1i32,
+    }
+}
+
+fn hex_available() -> bool needs { std.sys.Env, std.sys.Fs } {
+    std.sys.which("hex", std.sys.WhichMode.AllowScripts) is .Some(_)
+}
+
+fn run_hex(args: Vec<str>) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command("hex")
+    for arg in args.view_of() {
+        std.sys.arg(mut cmd, arg)
+    }
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let run_res: std.Result<std.sys.Output, std.sys.IoError> = try {
+        std.Result.Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        e => std.Result.Err(e),
+    }
+    match run_res {
+        .Ok(output) => .Ok(output),
+        .Err(e) => .Err("could not run hex: ${std.text.show(e)}"),
+    }
+}
+
+fn hex_message(output: std.sys.Output) -> str {
+    let out: str = output.stdout.trim()
+    if !out.is_empty() { return out }
+    let err: str = output.stderr.trim()
+    if !err.is_empty() { return err }
+    "".clone()
+}
+
+fn hex_error(context: str, output: std.sys.Output) -> str {
+    let message: str = hex_message(output)
+    if message.is_empty() {
+        "hex ${context} failed".clone()
+    } else {
+        "hex ${context} failed: ${message}"
+    }
+}
+
+pub fn hex_status() -> Option<HexStatus> needs { std.sys.Host } {
+    if !hex_available() { return .None }
+    let output: std.sys.Output = match run_hex(owned_hex_args(["status", "--json"])) {
+        .Ok(o) => o,
+        .Err(_) => return .None,
+    }
+    if exit_code(output.status) != 0 { return .None }
+    parse_hex_status(output.stdout)
+}
+
+pub fn hex_is_recording() -> bool needs { std.sys.Host } {
+    match hex_status() {
+        .Some(s) => s.is_recording(),
+        .None => false,
+    }
+}
+
+/// Toggles Hex dictation, starting Hex first when its CLI reports it isn't running.
+pub fn toggle_hex_dictation() -> Result<str, str> needs { std.sys.Host } {
+    if !hex_available() {
+        return .Err(HEX_INSTALL_HINT.clone())
+    }
+    let first: std.sys.Output = run_hex(owned_hex_args(["dictation", "toggle"]))?
+    let first_code: i32 = exit_code(first.status)
+    if first_code == 0 {
+        let message: str = hex_message(first)
+        return .Ok(if message.is_empty() { "toggled Hex dictation".clone() } else { message })
+    }
+    if first_code != 3 {
+        return .Err(hex_error("dictation toggle", first))
+    }
+    let started: std.sys.Output = run_hex(owned_hex_args(["start"]))?
+    if exit_code(started.status) != 0 {
+        return .Err(hex_error("start", started))
+    }
+    let retry: std.sys.Output = run_hex(owned_hex_args(["dictation", "toggle"]))?
+    if exit_code(retry.status) != 0 {
+        return .Err(hex_error("dictation toggle", retry))
+    }
+    let message: str = hex_message(retry)
+    .Ok(if message.is_empty() { "started Hex and toggled dictation".clone() } else { message })
+}
+
+/// Opens Hex, starting it hidden first when it isn't running, then shows its window.
+pub fn open_hex() -> Result<str, str> needs { std.sys.Host } {
+    if !hex_available() {
+        return .Err(HEX_INSTALL_HINT.clone())
+    }
+    let started: std.sys.Output = run_hex(owned_hex_args(["start"]))?
+    if exit_code(started.status) != 0 {
+        return .Err(hex_error("start", started))
+    }
+    let shown: std.sys.Output = run_hex(owned_hex_args(["window", "show"]))?
+    if exit_code(shown.status) != 0 {
+        // Older Hex builds may not support window show; start is still a success.
+        let message: str = hex_message(shown)
+        if !message.is_empty() {
+            // Keep the useful hint in normal logs but do not fail opening Hex.
+        }
+    }
+    .Ok("Hex".clone())
+}
+
+fn owned_hex_args(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items { out.push(item.clone()) }
+    out
+}

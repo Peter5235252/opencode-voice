@@ -1,0 +1,64 @@
+namespace opencode.voice
+
+test "quiet audio is skipped" {
+    let gate: WakeGate = WakeGate.new(16000u32, 0.01f32)
+    let zeros: [f32; 1600] = [0.0; 1600]
+    let (action, _) = gate.filter(zeros)
+    assert action == .Skip
+}
+
+test "speech preroll is replayed" {
+    let gate: WakeGate = WakeGate.new(16000u32, 0.01f32)
+    let zeros: [f32; 1600] = [0.0; 1600]
+    let (first, _) = gate.filter(zeros)
+    assert first == .Skip
+
+    let loud: [f32; 1600] = [0.5; 1600]
+    let (action, audio) = gate.filter(loud)
+    assert action == .Feed
+    assert audio.len() == 3200u64
+    assert audio[0] == 0.0f32
+    assert audio[3199] == 0.5f32
+}
+
+test "silence after speech deactivates" {
+    let gate: WakeGate = WakeGate.new(16000u32, 0.01f32)
+    let zeros: [f32; 1600] = [0.0; 1600]
+    let loud: [f32; 1600] = [0.5; 1600]
+    let (first, _) = gate.filter(loud)
+    assert first == .Feed
+    for _ in 0..9u64 {
+        let (action, _) = gate.filter(zeros)
+        assert action == .Feed
+    }
+    let (action, _) = gate.filter(zeros)
+    assert action == .Deactivate
+    let (after, _) = gate.filter(zeros)
+    assert after == .Skip
+}
+
+test "zero threshold disables the gate" {
+    let gate: WakeGate = WakeGate.new(16000u32, 0.0f32)
+    let zeros: [f32; 1600] = [0.0; 1600]
+    let (action, _) = gate.filter(zeros)
+    assert action == .Feed
+}
+
+test "pending history keeps only the last two seconds" {
+    let history: Vec<f32> = Vec.new<f32>()
+    let first: [f32; 4] = [1.0, 2.0, 3.0, 4.0]
+    push_pending_history(mut history, first, 2u32)
+    assert history.len() == 4u64
+    let second: [f32; 4] = [5.0, 6.0, 7.0, 8.0]
+    push_pending_history(mut history, second, 2u32)
+    assert history.len() == 4u64
+    assert history[0] == 5.0f32
+    assert history[3] == 8.0f32
+}
+
+test "audio rms matches quiet and loud chunks" {
+    let zeros: [f32; 1600] = [0.0; 1600]
+    assert audio_rms(zeros) == 0.0f32
+    let loud: [f32; 1600] = [0.5; 1600]
+    assert audio_rms(loud) > 0.49f32 && audio_rms(loud) < 0.51f32
+}

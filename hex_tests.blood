@@ -1,0 +1,55 @@
+namespace opencode.voice
+
+fn status_ok(json: str) -> HexStatus {
+    match parse_hex_status(json) {
+        .Some(s) => s,
+        .None => {
+            assert false
+            HexStatus { running: false, listener_status: "", capture_state: "", capture_recording: .None }
+        },
+    }
+}
+
+test "parses idle hex status" {
+    let json: str = r#"{"version":6,"status":"status","listener":{"running":true,"status":"Listening"},"capture":{"state":"idle","recording":null,"pending_jobs":0},"meeting":{"state":"idle"}}"#
+    let status: HexStatus = status_ok(json)
+    assert status.running
+    assert status.listener_status == "Listening"
+    assert status.capture_state == "idle"
+    assert status.capture_recording is .None
+    assert !status.is_recording()
+}
+
+test "detects hex dictation and transcription" {
+    let dictating: str = r#"{"listener":{"running":true,"status":"Listening"},"capture":{"state":"recording","recording":"dictation"}}"#
+    let status: HexStatus = status_ok(dictating)
+    assert status.capture_recording is .Some("dictation")
+    assert status.is_recording()
+
+    let transcribing: str = r#"{"listener":{"running":true,"status":"Listening"},"capture":{"state":"transcribing","recording":null}}"#
+    let status2: HexStatus = status_ok(transcribing)
+    assert status2.is_recording()
+
+    let idle_recording: str = r#"{"capture":{"state":"idle","recording":"service"}}"#
+    let status3: HexStatus = status_ok(idle_recording)
+    assert status3.is_recording()
+}
+
+test "rejects malformed hex status" {
+    assert parse_hex_status("not json") is .None
+    assert parse_hex_status("[1,2]") is .None
+    assert parse_hex_status(r#"{"capture":{"state":42}}"#) is .None
+}
+
+test "counting notice lists hex commands and replacement id" {
+    let body: str = listening_body(3)
+    assert body.contains("I'm listening... 3")
+    assert body.contains("dictate")
+    assert body.contains("open Hex")
+    let args: Vec<str> = listening_args(3, "42")
+    assert args.contains("--replace-id")
+    assert args.contains("42")
+    assert args.contains("OpenCode Voice")
+    let first: Vec<str> = listening_args(3, "")
+    assert !first.contains("--replace-id")
+}

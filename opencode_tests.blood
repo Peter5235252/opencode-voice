@@ -1,0 +1,39 @@
+namespace opencode.voice
+
+fn sessions_ok(response: str) -> Vec<str> {
+    match parse_active_sessions(response) {
+        .Ok(v) => v,
+        .Err(_) => {
+            assert false
+            Vec.new<str>()
+        },
+    }
+}
+
+test "parses active sessions" {
+    let response: str = r#"{"data":{"ses_a":{"type":"running"},"ses_b":{"type":"running"}}}"#
+    let sessions: Vec<str> = sessions_ok(response)
+    assert sessions.len() == 2u64
+    let sorted: Vec<str> = sessions
+    sorted.sort()
+    assert sorted[0] == "ses_a"
+    assert sorted[1] == "ses_b"
+}
+
+test "parses empty active sessions" {
+    let sessions: Vec<str> = sessions_ok(r#"{"data":{}}"#)
+    assert sessions.len() == 0u64
+}
+
+test "rejects invalid active session response" {
+    assert parse_active_sessions(r#"{"oops":true}"#).is_err()
+    assert parse_active_sessions("not json").is_err()
+    assert parse_active_sessions(r#"{"data":null}"#).is_err()
+}
+
+test "parses interrupt results" {
+    assert parse_interrupted(r#"{"interrupted":true}"#)
+    assert !parse_interrupted(r#"{"interrupted":false}"#)
+    assert !parse_interrupted("not json")
+    assert !parse_interrupted(r#"{"other":1}"#)
+}
